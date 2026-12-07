@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Auth;
 
 public class PolkitAuthHelperApp : Singularity.Application {
