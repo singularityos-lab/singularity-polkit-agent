@@ -198,7 +198,7 @@ namespace Singularity.Auth {
         public void fallback_to_password() {
             string note = fingerprint_state == "nomatch"
                 ? _("Too many attempts. Enter your password instead.")
-                : _("Enter your password to continue.");
+                : _("Enter your password.");
             show_password_page(note);
         }
 
@@ -224,7 +224,7 @@ namespace Singularity.Auth {
                 set_fingerprint_state("nomatch", "");
                 return;
             }
-            show_error(text != "" ? text : _("Sorry, that didn't work. Please try again."));
+            show_error(text != "" ? text : _("Authentication failed. Try again."));
             enable_entry(true);
         }
 
