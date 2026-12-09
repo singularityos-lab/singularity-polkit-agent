@@ -4,7 +4,7 @@ project('singularity-polkit-agent', 'vala', 'c',
 )
 
 # Dependencies
-gtk4_dep = dependency('sit-1')
+sit_dep = dependency('sit-1')
 polkit_gobject_dep = dependency('polkit-gobject-1')
 polkit_agent_dep = dependency('polkit-agent-1')
 
@@ -57,7 +57,7 @@ executable('singularity-polkit-auth-helper',
     '-DGETTEXT_PACKAGE="singularity-polkit-agent"',
   ],
   dependencies: [
-    gtk4_dep,
+    sit_dep,
     dependency('gio-unix-2.0'),
     libsingularity_dep,
   ],

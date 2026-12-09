@@ -118,7 +118,7 @@ namespace Singularity.Auth {
 
             string safe_icon = "dialog-password";
             if (icon_name != "") {
-                var theme = Sit.IconTheme.get_for_display(Gdk.Display.get_default());
+                var theme = Sit.IconTheme.get_for_display(Sit.Display.get_default());
                 if (theme.has_icon(icon_name)) safe_icon = icon_name;
             }
             var icon = new Image.from_icon_name(safe_icon);
