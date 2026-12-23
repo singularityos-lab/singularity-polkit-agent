@@ -1,0 +1,196 @@
+package main
+
+import linux
+import sinty
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+@threadlocal
+var outcomes texts.List = texts.NewList()
+
+fn outcomeName(outcome FlowOutcome) String {
+    match outcome {
+        Gained: "gained"
+        Dismissed: "dismissed"
+        Cancelled: "cancelled"
+    }
+}
+
+fn heardOutcomes() String {
+    outcomes.With(fn(list texts.List) String {
+        var all = ""
+        var index = 0
+        while index < list.Len() {
+            all = all + (if index > 0 { " " } else { "" }) + list.At(index)
+            index += 1
+        }
+        all
+    })
+}
+
+fn clearOutcomes() void { outcomes.Edit(fn(&list texts.List) void { list = texts.NewList() }) }
+
+fn flowFor(mode String) AuthFlow {
+    clearOutcomes()
+    const flow = newAuthFlow("org.example.test", "Test", "", "nobody", "cookie-7", fn(outcome FlowOutcome) void {
+        const name = outcomeName(outcome)
+        outcomes.Edit(fn(&list texts.List) void capture(name) { list.Append(text.Copy(name)) })
+    })
+    if mode != "" { flow.setMode(mode) }
+    flow
+}
+
+fn queuedAnswer(flow AuthFlow) String {
+    var queued = ""
+    flow.see(fn(state flowState) void capture(&queued) {
+        queued = match sinty.CloneOption<String>(state.queuedResponse, fn(answer String) String { text.Copy(answer) }) {
+            Some(answer): "queued:" + answer
+            None: "none"
+        }
+    })
+    queued
+}
+
+fn settle(rounds i32) void {
+    var round = 0
+    while round < rounds {
+        discard sit.Iterate(false)
+        round += 1
+    }
+}
+
+fn waitOutcome() void {
+    const end = gio.GetMonotonicTime() + 10000000
+    while heardOutcomes() == "" && gio.GetMonotonicTime() < end { discard sit.Iterate(true) }
+}
+
+fn writeProgram(folder String, name String, lines String) String {
+    const path = gio.BuildFilename(folder, name)
+    gio.FileSetContentsFull(path, bytes.FromText("#!/bin/sh\n" + lines), gio.FileSetContentsFlagsConsistent(), 448) else problem { panic(problem.Message) }
+    path
+}
+
+fn readAll(path String) String {
+    const data = gio.FileGetContents(path) else { return "" }
+    const content = data.Text() else { return "" }
+    content
+}
+
+fn useRights(folder String, program String) void {
+    const socket = gio.BuildFilename(folder, "missing.socket")
+    rights.Edit(fn(&helper rightsHelper) void capture(socket, program) {
+        helper.socket = text.Copy(socket)
+        helper.places = texts.NewList()
+        helper.places.Append(text.Copy(program))
+    })
+}
+
+fn testFolder() String {
+    const folder = gio.BuildFilename(gio.GetTmpDir(), "polkit-test-" + gio.UuidStringRandom())
+    discard gio.MkdirWithParents(folder, 448)
+    folder
+}
+
+fn rightsProgram(folder String) String {
+    const log = gio.BuildFilename(folder, "rights.log")
+    writeProgram(folder, "rights", "echo \"arguments $*\" >> '" + log + "'\nread cookie\necho \"cookie $cookie\" >> '" + log +
+        "'\necho 'PAM_PROMPT_ECHO_OFF PIN: '\nread answer\necho \"answer $answer\" >> '" + log +
+        "'\nif [ \"$answer\" = 2468 ]; then echo SUCCESS; else echo 'PAM_ERROR_MSG Wrong PIN'; echo FAILURE; fi\n")
+}
+
+fn dialogProgramFor(folder String, body String) void {
+    const log = gio.BuildFilename(folder, "dialog.log")
+    const path = writeProgram(folder, "dialog", "log='" + log + "'\necho \"arguments $*\" >> \"$log\"\n" + body)
+    dialogPath.Edit(fn(&kept String) void capture(path) { kept = text.Copy(path) })
+}
+
+test "an answer typed before the question waits for it" {
+    const flow = flowFor("password")
+    expect(flow.helperSaid("response 2468"))
+    expect(queuedAnswer(flow) == "queued:2468")
+    flow.sessionEvent(.AskSecret("PIN: "))
+    expect(queuedAnswer(flow) == "none")
+    flow.finish(false, "test")
+    settle(20)
+    expect(heardOutcomes() == "dismissed")
+}
+
+test "a dismissed dialog refuses once and a late success changes nothing" {
+    const flow = flowFor("password")
+    expect(!flow.helperSaid("cancel"))
+    flow.sessionEvent(.Completed(true))
+    settle(40)
+    expect(heardOutcomes() == "dismissed")
+    flow.finish(true, "late")
+    settle(40)
+    expect(heardOutcomes() == "dismissed")
+}
+
+test "a withdrawn request is cancelled even when the user was authenticated" {
+    const flow = flowFor("password")
+    flow.sessionEvent(.Completed(true))
+    flow.Withdraw()
+    settle(40)
+    expect(heardOutcomes() == "cancelled")
+}
+
+test "the state of a request goes with it" {
+    const flow = flowFor("password")
+    expect(flow.helperSaid("response 2468"))
+    flow.finish(false, "test")
+    settle(20)
+    expect(queuedAnswer(flow) == "")
+    expect(flow.finished())
+}
+
+test "a match of the reader alone never authenticates" {
+    const flow = flowFor("fingerprint")
+    flow.fingerprintEvent(.Status("verify-match"))
+    settle(40)
+    expect(heardOutcomes() == "")
+    flow.finish(false, "test")
+    settle(20)
+    expect(heardOutcomes() == "dismissed")
+}
+
+test "a missing rights helper refuses" {
+    const folder = testFolder()
+    useRights(folder, gio.BuildFilename(folder, "missing"))
+    const flow = flowFor("password")
+    flow.startSession()
+    waitOutcome()
+    expect(heardOutcomes() == "dismissed")
+}
+
+test "a wrong PIN asks again and the right one authenticates" {
+    const folder = testFolder()
+    useRights(folder, rightsProgram(folder))
+    dialogProgramFor(folder, "tries=0\nwhile read line; do echo \"line $line\" >> \"$log\"\ncase \"$line\" in\n" +
+        "request*) tries=$((tries + 1)); if [ $tries = 1 ]; then echo 'response 1111'; else echo 'response 2468'; fi ;;\nesac\ndone\n")
+    const flow = flowFor("")
+    flow.startSession()
+    waitOutcome()
+    expect(heardOutcomes() == "gained")
+    const log = readAll(gio.BuildFilename(folder, "rights.log"))
+    expect(log == "arguments nobody\ncookie cookie-7\nanswer 1111\narguments nobody\ncookie cookie-7\nanswer 2468\n")
+    settle(20)
+    const dialog = readAll(gio.BuildFilename(folder, "dialog.log"))
+    expect(text.StartsWith(dialog, "arguments org.example.test Test  nobody password\n"))
+    expect(text.Contains(dialog, "line request 0 PIN:"))
+    expect(text.Contains(dialog, "line error Wrong PIN"))
+    expect(text.Contains(dialog, "line failed Wrong PIN"))
+    expect(!text.Contains(dialog, "2468"))
+}
+
+test "a dialog that closes refuses the request" {
+    const folder = testFolder()
+    useRights(folder, rightsProgram(folder))
+    dialogProgramFor(folder, "read line\nexit 0\n")
+    const flow = flowFor("")
+    flow.startSession()
+    waitOutcome()
+    expect(heardOutcomes() == "dismissed")
+}

@@ -1,0 +1,509 @@
+package main
+
+import linux
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn fingerprintWaitMilliseconds() u32 { 600 }
+
+fn successLingerMilliseconds() u32 { 450 }
+
+/// How a request ended.
+enum FlowOutcome {
+    /// The helper of polkit authenticated the user.
+    Gained
+    /// The user dismissed the dialog.
+    Dismissed
+    /// The daemon withdrew the request.
+    Cancelled
+}
+
+struct flowState {
+    actionId String
+    message String
+    iconName String
+    userName String
+    cookie String
+    fingerprint Option<FingerprintWatch>
+    session Option<PolkitSession>
+    serial u64
+    helper Option<sinty.CommandProcess>
+    mode String
+    awaitingResponse bool
+    queuedResponse Option<String>
+    lastError String
+    decideSource u32
+    started bool
+    finished bool
+    gained bool
+    cancelled bool
+    done Option<fn(FlowOutcome) void>
+}
+
+@threadlocal
+var flowStates col.Map<flowState> = col.NewMap<flowState>()
+
+/// One authentication: the conversation with polkit's helper and the dialog that shows it.
+struct AuthFlow {
+    id u64
+
+    fn change(self, update fn(&flowState) void) void {
+        const key = format.U64(self.id)
+        flowStates.Edit(fn(&table col.Map<flowState>) void capture(key, update) { discard table.Edit(key, update) })
+    }
+
+    fn mode(self) String {
+        var mode = ""
+        self.change(fn(&state flowState) void capture(&mode) { mode = text.Copy(state.mode) })
+        mode
+    }
+
+    fn see(self, look fn(flowState) void) void {
+        const key = format.U64(self.id)
+        flowStates.With(fn(table col.Map<flowState>) void capture(key, look) { discard table.Visit(key, look) })
+    }
+
+    fn setMode(self, mode String) void {
+        self.change(fn(&state flowState) void capture(mode) { state.mode = text.Copy(mode) })
+    }
+
+    fn finished(self) bool {
+        var finished = true
+        self.change(fn(&state flowState) void capture(&finished) { finished = state.finished })
+        finished
+    }
+
+    fn fingerprint(self) Option<FingerprintWatch> {
+        var found Option<FingerprintWatch> = .None
+        self.see(fn(state flowState) void capture(&found) {
+            found = sinty.CloneOption<FingerprintWatch>(state.fingerprint, fn(watch FingerprintWatch) FingerprintWatch { watch.Clone() })
+        })
+        found
+    }
+
+    fn userName(self) String {
+        var name = ""
+        self.change(fn(&state flowState) void capture(&name) { name = text.Copy(state.userName) })
+        name
+    }
+
+    fn begin(self) void {
+        const flow = AuthFlow { id = self.id }
+        ProbeFingerprint(self.userName(), fn(found Option<FingerprintWatch>) void capture(flow) { flow.probed(found) })
+    }
+
+    fn probed(self, found Option<FingerprintWatch>) void {
+        if self.finished() {
+            match found {
+                Some(watch): watch.Release()
+                None: {}
+            }
+            return
+        }
+        const flow = AuthFlow { id = self.id }
+        match found {
+            Some(watch): {
+                const kept = watch.Clone()
+                var pending Option<FingerprintWatch> = .Some($kept)
+                self.change(fn(&state flowState) void capture(&pending) { state.fingerprint = replace pending with .None })
+                FollowFingerprint(watch, fn(event FingerprintEvent) void capture(flow) { flow.fingerprintEvent(event) })
+            }
+            None: {}
+        }
+        self.change(fn(&state flowState) void { state.started = true })
+        self.startSession()
+        if self.finished() return
+        if found.IsNone() {
+            self.decide("password")
+            return
+        }
+        if self.mode() != "" return
+        const timer = sit.AddTimeout(0, fingerprintWaitMilliseconds(), fn() bool capture(flow) {
+            flow.change(fn(&state flowState) void { state.decideSource = 0 })
+            flow.decide("fingerprint")
+            false
+        })
+        self.change(fn(&state flowState) void capture(timer) { state.decideSource = timer })
+    }
+
+    fn fingerprintEvent(self, event FingerprintEvent) void {
+        match event {
+            Started: {
+                self.decide("fingerprint")
+                self.send("fp ready")
+            }
+            Present(present): {
+                if present && self.mode() == "fingerprint" { self.send("fp scanning") }
+            }
+            Status(status): self.verifyStatus(status)
+        }
+    }
+
+    fn verifyStatus(self, status String) void {
+        if self.mode() != "fingerprint" return
+        if status == "verify-match" {
+            self.send("fp match")
+            return
+        }
+        if status == "verify-no-match" {
+            self.send("fp nomatch")
+            return
+        }
+        if status == "verify-retry-scan" || status == "verify-swipe-too-short" ||
+            status == "verify-finger-not-centered" || status == "verify-remove-and-retry" {
+            self.send("fp retry " + status)
+        }
+    }
+
+    fn startSession(self) void {
+        if self.finished() return
+        var serial u64 = 0
+        var user = ""
+        var cookie = ""
+        self.change(fn(&state flowState) void capture(&serial, &user, &cookie) {
+            state.serial = state.serial + 1
+            serial = state.serial
+            state.awaitingResponse = false
+            state.lastError = ""
+            user = text.Copy(state.userName)
+            cookie = text.Copy(state.cookie)
+        })
+        const flow = AuthFlow { id = self.id }
+        const begun = StartPolkitSession(user, cookie, fn(event SessionEvent) void capture(flow, serial) {
+            if flow.serial() == serial { flow.sessionEvent(event) }
+        })
+        const session = begun else problem {
+            gio.Warning(logDomain(), problem)
+            self.finish(false, "authentication helper did not start")
+            return
+        }
+        var pending Option<PolkitSession> = .Some($session)
+        self.change(fn(&state flowState) void capture(&pending) { state.session = replace pending with .None })
+    }
+
+    fn serial(self) u64 {
+        var serial u64 = 0
+        self.change(fn(&state flowState) void capture(&serial) { serial = state.serial })
+        serial
+    }
+
+    fn discardSession(self) void {
+        var ended Option<PolkitSession> = .None
+        self.change(fn(&state flowState) void capture(&ended) {
+            state.serial = state.serial + 1
+            ended = replace state.session with .None
+            state.awaitingResponse = false
+        })
+        const session = ended else { return }
+        session.Cancel()
+    }
+
+    fn sessionEvent(self, event SessionEvent) void {
+        match event {
+            AskSecret(prompt): self.request(prompt, false)
+            AskOpen(prompt): self.request(prompt, true)
+            Info(message): {
+                if self.mode() == "" && !self.fingerprint().IsNone() {
+                    self.decide("fingerprint")
+                    return
+                }
+                if self.mode() == "password" { self.send("info " + message) }
+            }
+            Problem(message): self.problem(message)
+            Completed(gained): self.completed(gained)
+        }
+    }
+
+    fn request(self, prompt String, echo bool) void {
+        self.change(fn(&state flowState) void { state.awaitingResponse = true })
+        const mode = self.mode()
+        if mode == "" {
+            self.decide("password")
+        } else {
+            if mode == "fingerprint" {
+                self.setMode("password")
+                self.quietFingerprint()
+                self.send("fallback")
+            }
+        }
+        var queued Option<String> = .None
+        self.change(fn(&state flowState) void capture(&queued) { queued = replace state.queuedResponse with .None })
+        match queued {
+            Some(answer): {
+                self.respond(answer)
+                return
+            }
+            None: {}
+        }
+        self.send((if echo { "request 1 " } else { "request 0 " }) + prompt)
+    }
+
+    fn quietFingerprint(self) void {
+        match self.fingerprint() {
+            Some(watch): watch.SetActive(false)
+            None: {}
+        }
+    }
+
+    fn problem(self, message String) void {
+        self.change(fn(&state flowState) void capture(message) { state.lastError = text.Copy(message) })
+        const watch = self.fingerprint()
+        if self.mode() == "" && !watch.IsNone() { self.decide("fingerprint") }
+        if self.mode() == "fingerprint" {
+            const seen = match watch {
+                Some(found): found.SeenVerify()
+                None: false
+            }
+            if !seen { self.send("fp retry " + message) }
+            return
+        }
+        if self.mode() == "password" { self.send("error " + message) }
+    }
+
+    fn completed(self, gained bool) void {
+        var error = ""
+        self.change(fn(&state flowState) void capture(&error) {
+            state.serial = state.serial + 1
+            state.session = .None
+            state.awaitingResponse = false
+            error = text.Copy(state.lastError)
+        })
+        const flow = AuthFlow { id = self.id }
+        if gained {
+            self.send("success")
+            const linger = if self.mode() == "fingerprint" { successLingerMilliseconds() } else { 0 }
+            discard sit.AddTimeout(0, linger, fn() bool capture(flow) {
+                flow.finish(true, "authenticated")
+                false
+            })
+            return
+        }
+        self.send("failed " + error)
+        if self.mode() == "password" {
+            self.blockThenStart()
+            return
+        }
+        self.startSession()
+    }
+
+    fn blockThenStart(self) void {
+        const flow = AuthFlow { id = self.id }
+        match self.fingerprint() {
+            Some(watch): watch.Block(fn() void capture(flow) { flow.startSession() })
+            None: self.startSession()
+        }
+    }
+
+    fn usePassword(self) void {
+        if self.mode() != "fingerprint" || self.finished() return
+        self.setMode("password")
+        self.quietFingerprint()
+        self.discardSession()
+        self.blockThenStart()
+    }
+
+    fn respond(self, answer String) void {
+        var live Option<PolkitSession> = .None
+        self.change(fn(&state flowState) void { state.awaitingResponse = false })
+        self.see(fn(state flowState) void capture(&live) {
+            live = sinty.CloneOption<PolkitSession>(state.session, fn(session PolkitSession) PolkitSession { session.Clone() })
+        })
+        match live {
+            Some(session): session.Respond(answer)
+            None: {}
+        }
+    }
+
+    fn stopDeciding(self) void {
+        var timer u32 = 0
+        self.change(fn(&state flowState) void capture(&timer) {
+            timer = state.decideSource
+            state.decideSource = 0
+        })
+        if timer != 0 { discard sit.RemoveSource(timer) }
+    }
+
+    fn decide(self, chosen String) void {
+        if self.mode() != "" || self.finished() return
+        self.setMode(chosen)
+        self.stopDeciding()
+        var words = texts.NewList()
+        words.Append(dialogProgram())
+        self.change(fn(&state flowState) void capture(&words) {
+            words.Append(text.Copy(state.actionId))
+            words.Append(text.Copy(state.message))
+            words.Append(text.Copy(state.iconName))
+            words.Append(text.Copy(state.userName))
+        })
+        words.Append(text.Copy(chosen))
+        const started = sinty.LaunchCommand(sinty.CommandList(words), .Control) else problem {
+            gio.Warning(logDomain(), "Cannot start the authentication dialog: " + problem)
+            self.finish(false, "dialog did not start")
+            return
+        }
+        const process = started.Clone()
+        var pending Option<sinty.CommandProcess> = .Some($started)
+        self.change(fn(&state flowState) void capture(&pending) { state.helper = replace pending with .None })
+        self.readHelper(process)
+    }
+
+    fn readHelper(self, process sinty.CommandProcess) void {
+        const flow = AuthFlow { id = self.id }
+        const kept = process.Clone()
+        process.ReadLine(fn(line Option<String>) void capture(flow, $kept) {
+            match line {
+                Some(content): { if flow.helperSaid(content) { flow.readHelper(kept) } }
+                None: flow.finish(false, "dialog closed")
+            }
+        })
+    }
+
+    fn helperSaid(self, line String) bool {
+        if text.StartsWith(line, "response ") {
+            const answer = texts.Slice(line, 9, text.ByteLen(line))
+            var awaiting = false
+            self.change(fn(&state flowState) void capture(answer, &awaiting) {
+                awaiting = state.awaitingResponse
+                if !awaiting { state.queuedResponse = .Some(text.Copy(answer)) }
+            })
+            if awaiting { self.respond(answer) }
+            return true
+        }
+        if line == "password" {
+            self.usePassword()
+            return true
+        }
+        if line == "cancel" {
+            self.finish(false, "dialog cancelled")
+            return false
+        }
+        true
+    }
+
+    fn send(self, line String) void {
+        var live Option<sinty.CommandProcess> = .None
+        self.see(fn(state flowState) void capture(&live) {
+            live = sinty.CloneOption<sinty.CommandProcess>(state.helper, fn(process sinty.CommandProcess) sinty.CommandProcess { process.Clone() })
+        })
+        const process = live else { return }
+        if !process.WriteText(texts.Replace(line, "\n", " ") + "\n") { gio.Debug(logDomain(), "Authentication dialog is gone") }
+    }
+
+    /// Ends the request because the daemon no longer wants it.
+    fn Withdraw(self) void {
+        self.change(fn(&state flowState) void { state.cancelled = true })
+        const flow = AuthFlow { id = self.id }
+        discard sit.AddIdle(200, fn() bool capture(flow) {
+            flow.finish(false, "request cancelled by polkit")
+            false
+        })
+    }
+
+    fn finish(self, gained bool, reason String) void {
+        if self.finished() return
+        gio.Debug(logDomain(), "Authentication flow finished: " + reason)
+        self.change(fn(&state flowState) void capture(gained) {
+            state.finished = true
+            state.gained = gained
+        })
+        self.stopDeciding()
+        self.discardSession()
+        match self.fingerprint() {
+            Some(watch): {
+                watch.SetActive(false)
+                watch.Release()
+            }
+            None: {}
+        }
+        var helper Option<sinty.CommandProcess> = .None
+        self.change(fn(&state flowState) void capture(&helper) { helper = replace state.helper with .None })
+        match helper {
+            Some(process): sinty.CloseCommandInput(process)
+            None: {}
+        }
+        const flow = AuthFlow { id = self.id }
+        discard sit.AddIdle(200, fn() bool capture(flow) {
+            flow.tell()
+            false
+        })
+    }
+
+    fn tell(self) void {
+        var outcome FlowOutcome = .Dismissed
+        var waiting Option<fn(FlowOutcome) void> = .None
+        self.change(fn(&state flowState) void capture(&outcome, &waiting) {
+            if state.gained { outcome = .Gained }
+            if state.cancelled { outcome = .Cancelled }
+            state.queuedResponse = .None
+            waiting = replace state.done with .None
+        })
+        const key = format.U64(self.id)
+        flowStates.Edit(fn(&table col.Map<flowState>) void capture(key) { discard table.Remove(key) })
+        const done = replace waiting with .None else { return }
+        done(outcome)
+    }
+}
+
+/// The path of this program.
+fn programPath() String {
+    const path = linux.ReadLink("/proc/self/exe") else { return "" }
+    path
+}
+
+@threadlocal
+var dialogPath String = ""
+
+/// The program that shows the dialog, beside this one.
+fn dialogProgram() String {
+    const chosen = dialogPath.With(fn(path String) String { text.Copy(path) })
+    if chosen != "" return chosen
+    gio.BuildFilename(gio.PathDirname(programPath()), "singularity-polkit-auth-helper")
+}
+
+/// Authenticates a user for a request of the daemon; done learns the outcome once.
+fn StartAuthFlow(
+    actionId String, message String, iconName String, userName String, cookie String,
+    $done fn(FlowOutcome) void
+) AuthFlow {
+    const flow = newAuthFlow(actionId, message, iconName, userName, cookie, $done)
+    flow.begin()
+    flow
+}
+
+fn newAuthFlow(
+    actionId String, message String, iconName String, userName String, cookie String,
+    $done fn(FlowOutcome) void
+) AuthFlow {
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    var pending Option<fn(FlowOutcome) void> = .Some($done)
+    flowStates.Edit(fn(&table col.Map<flowState>) void capture(key, actionId, message, iconName, userName, cookie, &pending) {
+        table.Set(key, flowState {
+            actionId = text.Copy(actionId)
+            message = text.Copy(message)
+            iconName = text.Copy(iconName)
+            userName = text.Copy(userName)
+            cookie = text.Copy(cookie)
+            fingerprint = .None
+            session = .None
+            serial = 0
+            helper = .None
+            mode = ""
+            awaitingResponse = false
+            queuedResponse = .None
+            lastError = ""
+            decideSource = 0
+            started = false
+            finished = false
+            gained = false
+            cancelled = false
+            done = replace pending with .None
+        })
+    })
+    AuthFlow { id = id }
+}

@@ -1,0 +1,180 @@
+package main
+
+import linux
+import sinty
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn logDomain() String { "singularity-polkit-agent" }
+
+fn applicationId() String { "dev.sinty.PolkitAgent" }
+
+fn applicationPath() String { "/dev/sinty/PolkitAgent" }
+
+fn stateInterface() String { "dev.sinty.PolkitAgent.Authentication" }
+
+fn stateXml() String {
+    "<node><interface name='dev.sinty.PolkitAgent.Authentication'>" +
+        "<property name='Authenticating' type='b' access='read'/>" +
+        "<signal name='AuthenticatingChanged'><arg type='b' name='authenticating'/></signal>" +
+        "</interface></node>"
+}
+
+fn applicationXml() String {
+    "<node><interface name='org.freedesktop.Application'>" +
+        "<method name='Activate'><arg type='a{sv}' name='platform-data' direction='in'/></method>" +
+        "<method name='Open'><arg type='as' name='uris' direction='in'/><arg type='a{sv}' name='platform-data' direction='in'/></method>" +
+        "<method name='ActivateAction'><arg type='s' name='action-name' direction='in'/>" +
+        "<arg type='av' name='parameter' direction='in'/><arg type='a{sv}' name='platform-data' direction='in'/></method>" +
+        "</interface></node>"
+}
+
+struct restartState {
+    path String
+    arguments String
+    pending bool
+    waiting bool
+    watch Option<sinty.FileWatch>
+}
+
+@threadlocal
+var restarting restartState = restartState { path = "" arguments = "" pending = false waiting = false watch = .None }
+
+fn answerState(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "Get" {
+        if parameters.At(1).Text() != "Authenticating" {
+            call.Fail("org.freedesktop.DBus.Error.InvalidArgs", "No such property")
+            return
+        }
+        call.Return(sinty.VariantTuple1(sinty.VariantBoxed(sinty.VariantBool(Authenticating()))))
+        return
+    }
+    if call.Method == "GetAll" {
+        var all = sinty.NewVariantBuilder("a{sv}")
+        all.AddEntry("Authenticating", sinty.VariantBool(Authenticating()))
+        call.Return(sinty.VariantTuple1(all.End()))
+        return
+    }
+    call.Fail(sinty.BusErrorUnknownMethod(), "No such method")
+}
+
+fn watchProgram() void {
+    const path = linux.ReadLink("/proc/self/exe") else problem {
+        gio.Warning(logDomain(), "Cannot watch the agent executable: " + linux.Describe(problem))
+        return
+    }
+    const watch = sinty.WatchPath(path, false, fn(first String, second String, event sinty.FileEvent) void {
+        discard first
+        discard second
+        discard event
+        programChanged()
+    })
+    restarting.Edit(fn(&state restartState) void capture(path, watch) {
+        state.path = text.Copy(path)
+        state.watch = watch
+    })
+}
+
+fn programChanged() void {
+    const first = restarting.Edit(fn(&state restartState) bool {
+        const idle = !state.pending
+        state.pending = true
+        idle
+    })
+    if !first return
+    discard sit.AddTimeoutSeconds(0, 2, fn() bool {
+        restartWhenIdle()
+        false
+    })
+}
+
+fn restartWhenIdle() void {
+    if Authenticating() {
+        restarting.Edit(fn(&state restartState) void { state.waiting = true })
+        return
+    }
+    var path = ""
+    var arguments = ""
+    restarting.Edit(fn(&state restartState) void capture(&path, &arguments) {
+        state.waiting = false
+        path = text.Copy(state.path)
+        arguments = text.Copy(state.arguments)
+    })
+    if gio.FileTest(path, gio.FileTestIsExecutable()) {
+        gio.Message(logDomain(), "Agent executable was replaced, restarting")
+        const problem = linux.Execute(path, arguments)
+        gio.Warning(logDomain(), "Cannot restart the agent: " + linux.Describe(problem))
+    }
+    restarting.Edit(fn(&state restartState) void { state.pending = false })
+}
+
+fn requestsChanged(authenticating bool) void {
+    match sinty.SessionBus() {
+        Some(bus): bus.Emit(applicationPath() + "/Authentication", stateInterface(), "AuthenticatingChanged",
+            sinty.VariantTuple1(sinty.VariantBool(authenticating)))
+        None: {}
+    }
+    if authenticating return
+    const waiting = restarting.Edit(fn(&state restartState) bool { state.waiting })
+    if waiting { restartWhenIdle() }
+}
+
+/// Takes the name of the agent on the session bus; false when another agent already runs, which is then activated.
+fn becomePrimary(bus sinty.Bus) bool {
+    const reply = bus.CallSync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",
+        sinty.VariantTuple2(sinty.VariantText(applicationId()), sinty.VariantUint32(4)), 25000) else problem {
+        gio.Warning(logDomain(), "Failed to register: " + problem)
+        return true
+    }
+    const answer = reply.At(0).Uint32()
+    if answer == 1 || answer == 4 return true
+    var platform = sinty.NewVariantBuilder("a{sv}")
+    discard bus.CallSync(applicationId(), applicationPath(), "org.freedesktop.Application", "Activate",
+        sinty.VariantTuple1(platform.End()), 25000)
+    false
+}
+
+fn main(args [String]) i32 {
+    discard linux.IgnoreBrokenPipes()
+    var words = texts.NewList()
+    for argument in args { words.Append(text.Copy(argument)) }
+    const program = programPath()
+    restarting.Edit(fn(&state restartState) void capture(words, program) {
+        state.arguments = text.Copy(program)
+        var index = 0
+        while index < words.Len() {
+            state.arguments = state.arguments + "\0" + words.At(index)
+            index += 1
+        }
+    })
+    var stateExport Option<own sinty.Export> = .None
+    var applicationExport Option<own sinty.Export> = .None
+    match sinty.SessionBus() {
+        Some(bus): {
+            match bus.Export(applicationPath() + "/Authentication", stateXml(), stateInterface(),
+                fn(call sinty.Invocation, parameters sinty.Variant) void { answerState(call, parameters) }) {
+                Ok(held): { stateExport = .Some($held) }
+                Err(problem): gio.Warning(logDomain(), problem)
+            }
+            match bus.Export(applicationPath(), applicationXml(), "org.freedesktop.Application",
+                fn(call sinty.Invocation, parameters sinty.Variant) void {
+                    discard parameters
+                    call.ReturnEmpty()
+                }) {
+                Ok(held): { applicationExport = .Some($held) }
+                Err(problem): gio.Warning(logDomain(), problem)
+            }
+            if !becomePrimary(bus) return 0
+        }
+        None: {}
+    }
+    OnAuthenticatingChanged(fn(authenticating bool) void { requestsChanged(authenticating) })
+    RegisterAgent()
+    watchProgram()
+    while true { discard sit.Iterate(true) }
+    discard stateExport
+    discard applicationExport
+    0
+}

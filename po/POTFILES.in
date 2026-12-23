@@ -1,5 +1,5 @@
 # List of source files containing translatable strings.
-src/agent.vala
-src/auth_dialog.vala
-src/helper_main.vala
-src/main.vala
+legacy/src/agent.vala
+legacy/src/auth_dialog.vala
+legacy/src/helper_main.vala
+legacy/src/main.vala

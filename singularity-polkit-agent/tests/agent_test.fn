@@ -1,0 +1,60 @@
+package main
+
+import sinty
+import std.text
+
+fn described(event SessionEvent) String {
+    match event {
+        AskSecret(prompt): "secret:" + prompt
+        AskOpen(prompt): "open:" + prompt
+        Info(message): "info:" + message
+        Problem(message): "problem:" + message
+        Completed(gained): if gained { "gained" } else { "refused" }
+    }
+}
+
+test "the helper lines become events" {
+    expect(described(sessionEvent("PAM_PROMPT_ECHO_OFF Password: ")) == "secret:Password: ")
+    expect(described(sessionEvent("PAM_PROMPT_ECHO_ON Code: ")) == "open:Code: ")
+    expect(described(sessionEvent("PAM_ERROR_MSG Sorry")) == "problem:Sorry")
+    expect(described(sessionEvent("PAM_TEXT_INFO Swipe your finger")) == "info:Swipe your finger")
+    expect(described(sessionEvent("SUCCESS")) == "gained")
+    expect(described(sessionEvent("FAILURE")) == "refused")
+}
+
+test "an unknown line never authenticates" {
+    expect(described(sessionEvent("")) == "refused")
+    expect(described(sessionEvent("success")) == "refused")
+    expect(described(sessionEvent(" SUCCESS")) == "refused")
+}
+
+test "escapes of the helper are undone" {
+    expect(unescaped("one\\ntwo") == "one\ntwo")
+    expect(unescaped("a\\\\b\\\"c") == "a\\b\"c")
+    expect(unescaped("caff\\303\\250") == "caffè")
+    expect(unescaped("plain") == "plain")
+}
+
+test "the start time skips a program name with spaces" {
+    expect(startTime("12 (a ) b) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20") == 777)
+    expect(startTime("") == 0)
+}
+
+fn identity(kind String, user u32) sinty.Variant {
+    sinty.VariantTuple2(sinty.VariantText(kind), detail("uid", sinty.VariantUint32(user)))
+}
+
+test "the user of the session is preferred" {
+    var list = sinty.NewVariantBuilder("a(sa{sv})")
+    list.Add(identity("unix-group", 4))
+    list.Add(identity("unix-user", 0))
+    list.Add(identity("unix-user", 1000))
+    const offered = list.End()
+    const first = chooseIdentity(offered, 1000) else { 99 }
+    expect(first == 1000)
+    const second = chooseIdentity(offered, 1001) else { 99 }
+    expect(second == 0)
+    var groups = sinty.NewVariantBuilder("a(sa{sv})")
+    groups.Add(identity("unix-group", 4))
+    expect(chooseIdentity(groups.End(), 1000).IsNone())
+}

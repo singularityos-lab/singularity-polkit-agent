@@ -1,0 +1,352 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.format
+import std.process
+import std.text
+import texts
+
+fn agentPath() String { "/dev/sinty/PolicyKit1/AuthenticationAgent" }
+
+fn agentInterface() String { "org.freedesktop.PolicyKit1.AuthenticationAgent" }
+
+fn authorityName() String { "org.freedesktop.PolicyKit1" }
+
+fn agentXml() String {
+    "<node><interface name='org.freedesktop.PolicyKit1.AuthenticationAgent'>" +
+        "<method name='BeginAuthentication'>" +
+        "<arg type='s' name='action_id' direction='in'/><arg type='s' name='message' direction='in'/>" +
+        "<arg type='s' name='icon_name' direction='in'/><arg type='a{ss}' name='details' direction='in'/>" +
+        "<arg type='s' name='cookie' direction='in'/><arg type='a(sa{sv})' name='identities' direction='in'/></method>" +
+        "<method name='CancelAuthentication'><arg type='s' name='cookie' direction='in'/></method>" +
+        "</interface></node>"
+}
+
+fn failedError() String { "org.freedesktop.PolicyKit1.Error.Failed" }
+
+fn cancelledError() String { "org.freedesktop.PolicyKit1.Error.Cancelled" }
+
+fn requestCancelledError() String { "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code19" }
+
+struct agentState {
+    active i32
+    pending col.Map<AuthFlow>
+    exported Option<own sinty.Export>
+    subject Option<sinty.Variant>
+    registered bool
+    changed Option<sinty.Callback<bool>>
+}
+
+@threadlocal
+var agent agentState = agentState {
+    active = 0
+    pending = col.NewMap<AuthFlow>()
+    exported = .None
+    subject = .None
+    registered = false
+    changed = .None
+}
+
+/// Tells whether a request is open.
+fn Authenticating() bool { agent.Edit(fn(&state agentState) bool { state.active > 0 }) }
+
+/// Calls changed when the first request opens and when the last one ends.
+fn OnAuthenticatingChanged($changed fn(bool) void) void {
+    var pending Option<sinty.Callback<bool>> = .Some(sinty.NewCallback<bool>($changed))
+    agent.Edit(fn(&state agentState) void capture(&pending) { state.changed = replace pending with .None })
+}
+
+fn countRequest(step i32) void {
+    var told Option<sinty.Callback<bool>> = .None
+    var crossed = false
+    const now = agent.Edit(fn(&state agentState) i32 capture(step, &crossed) {
+        const before = state.active + 0
+        state.active = before + step
+        const after = state.active + 0
+        if (before == 0) != (after == 0) {
+            crossed = true
+        }
+        after
+    })
+    if crossed {
+        agent.With(fn(state agentState) void capture(&told) {
+            told = sinty.CloneOption<sinty.Callback<bool>>(state.changed, fn(changed sinty.Callback<bool>) sinty.Callback<bool> { changed.Clone() })
+        })
+    }
+    match told {
+        Some(changed): changed.Call(now > 0)
+        None: {}
+    }
+}
+
+fn detail(name String, value sinty.Variant) sinty.Variant {
+    var details = sinty.NewVariantBuilder("a{sv}")
+    details.AddEntry(name, value)
+    details.End()
+}
+
+fn sessionSubject(session String) sinty.Variant {
+    sinty.VariantTuple2(sinty.VariantText("unix-session"), detail("session-id", sinty.VariantText(session)))
+}
+
+fn processSubject() sinty.Variant {
+    const pid = u32.From(process.Id()) else { 0 }
+    var details = sinty.NewVariantBuilder("a{sv}")
+    details.AddEntry("pid", sinty.VariantUint32(pid))
+    details.AddEntry("start-time", sinty.VariantUint64(startTime(statLine())))
+    const user = i32.From(gio.CurrentUserId()) else { -1 }
+    details.AddEntry("uid", sinty.VariantInt32(user))
+    sinty.VariantTuple2(sinty.VariantText("unix-process"), details.End())
+}
+
+fn statLine() String {
+    const content = gio.FileGetContents("/proc/self/stat") else { return "" }
+    const line = content.Text() else { return "" }
+    line
+}
+
+/// Reads when a process started from its line in /proc/PID/stat, whose second field may hold spaces.
+fn startTime(stat String) u64 {
+    const parts = texts.Split(stat, 41)
+    const fields = texts.Split(gio.StrStrip(parts.At(parts.Len() - 1)), 32)
+    if fields.Len() < 20 return 0
+    const ticks = texts.ParseUnsigned(fields.At(19), 10, 64) else { 0 }
+    ticks
+}
+
+/// Offers this agent to the daemon for every session of the user.
+fn RegisterAgent() void {
+    var sessions = texts.NewList()
+    const current = gio.Getenv("XDG_SESSION_ID")
+    if current != "" { sessions.Append($current) }
+    const system = sinty.SystemBus() else {
+        gio.Warning(logDomain(), "Failed to register Polkit Agent: no system bus")
+        return
+    }
+    const owner = processSession(system)
+    if owner != "" && !sessions.Contains(owner) { sessions.Append($owner) }
+    const discovered = userSessions(system)
+    var index = 0
+    while index < discovered.Len() {
+        const session = discovered.At(index)
+        index += 1
+        if !sessions.Contains(session) { sessions.Append($session) }
+    }
+    if sessions.Len() == 0 {
+        match registerFor(system, processSubject()) {
+            Ok: gio.Debug(logDomain(), "Polkit Agent: registered via UnixProcess (fallback)")
+            Err(problem): gio.Warning(logDomain(), "Failed to register Polkit Agent: " + problem)
+        }
+        return
+    }
+    index = 0
+    while index < sessions.Len() {
+        const session = sessions.At(index)
+        index += 1
+        match registerFor(system, sessionSubject(session)) {
+            Ok: gio.Debug(logDomain(), "Polkit Agent: registered for session " + session)
+            Err(problem): gio.Warning(logDomain(), "Failed to register for session " + session + ": " + problem)
+        }
+    }
+}
+
+fn registerFor(bus sinty.Bus, subject sinty.Variant) Result<void, String> {
+    const exported = bus.Export(agentPath(), agentXml(), agentInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void { answerDaemon(call, parameters) }) else problem {
+        return .Err(problem)
+    }
+    const told = tellDaemon(bus, subject)
+    match told {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    var held Option<own sinty.Export> = .Some($exported)
+    var kept Option<sinty.Variant> = .Some(subject.Copy())
+    agent.Edit(fn(&state agentState) void capture(&held, &kept) {
+        state.exported = replace held with .None
+        state.subject = replace kept with .None
+        state.registered = true
+    })
+    const watched = bus.Share()
+    discard bus.WatchName(authorityName(), fn(present bool) void capture($watched) { daemonMoved(watched, present) })
+    .Ok
+}
+
+fn tellDaemon(bus sinty.Bus, subject sinty.Variant) Result<void, String> {
+    const locale = gio.GetenvValue("LANG") else { "en_US.UTF-8" }
+    const reply = bus.CallSync(authorityName(), "/org/freedesktop/PolicyKit1/Authority",
+        "org.freedesktop.PolicyKit1.Authority", "RegisterAuthenticationAgent",
+        sinty.VariantTuple3(subject, sinty.VariantText(locale), sinty.VariantText(agentPath())), 25000)
+    match reply {
+        Ok(answer): {
+            discard answer
+            .Ok
+        }
+        Err(problem): .Err(problem)
+    }
+}
+
+/// Registers again when the daemon comes back after a restart.
+fn daemonMoved(bus sinty.Bus, present bool) void {
+    var subject Option<sinty.Variant> = .None
+    if !present { agent.Edit(fn(&state agentState) void { state.registered = false }) }
+    agent.With(fn(state agentState) void capture(present, &subject) {
+        if !present || state.registered return
+        subject = sinty.CloneOption<sinty.Variant>(state.subject, fn(kept sinty.Variant) sinty.Variant { kept.Copy() })
+    })
+    if !present {
+        gio.Debug(logDomain(), "PolicyKit daemon disconnected from the bus")
+        return
+    }
+    const wanted = subject else { return }
+    match tellDaemon(bus, wanted) {
+        Ok: {
+            gio.Debug(logDomain(), "We are now a registered authentication agent")
+            agent.Edit(fn(&state agentState) void { state.registered = true })
+        }
+        Err(problem): gio.Debug(logDomain(), "Failed to register as an authentication agent: " + problem)
+    }
+}
+
+fn processSession(system sinty.Bus) String {
+    const pid = u32.From(process.Id()) else { 0 }
+    const found = system.CallSync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "GetSessionByPID", sinty.VariantTuple1(sinty.VariantUint32(pid)), 5000)
+    match found {
+        Ok(reply): {
+            const identifier = system.CallSync("org.freedesktop.login1", reply.At(0).Text(),
+                "org.freedesktop.DBus.Properties", "Get",
+                sinty.VariantTuple2(sinty.VariantText("org.freedesktop.login1.Session"), sinty.VariantText("Id")), 5000)
+            match identifier {
+                Ok(value): value.At(0).Unboxed().Text()
+                Err(problem): noSession(problem)
+            }
+        }
+        Err(problem): displaySession(system, problem)
+    }
+}
+
+fn noSession(problem String) String {
+    gio.Debug(logDomain(), "Polkit Agent: no session for this process: " + problem)
+    ""
+}
+
+fn displaySession(system sinty.Bus, reason String) String {
+    const user = system.CallSync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "GetUser", sinty.VariantTuple1(sinty.VariantUint32(gio.CurrentUserId())), 5000) else problem {
+        discard problem
+        return noSession(reason)
+    }
+    const display = system.CallSync("org.freedesktop.login1", user.At(0).Text(), "org.freedesktop.DBus.Properties", "Get",
+        sinty.VariantTuple2(sinty.VariantText("org.freedesktop.login1.User"), sinty.VariantText("Display")), 5000) else problem {
+        discard problem
+        return noSession(reason)
+    }
+    display.At(0).Unboxed().At(0).Text()
+}
+
+/// Lists the sessions of the user; a container asks the host, where the graphical session lives.
+fn userSessions(system sinty.Bus) texts.List {
+    var sessions = texts.NewList()
+    const hostSocket = "/run/host/run/dbus/system_bus_socket"
+    const onHost = gio.FileTest(hostSocket, gio.FileTestExists())
+    const opened = if onHost { sinty.BusForAddress("unix:path=" + hostSocket) } else { Result<sinty.Bus, String>.Ok(system.Share()) }
+    const bus = opened else problem {
+        gio.Debug(logDomain(), "find_all_user_sessions: " + problem)
+        return sessions
+    }
+    const reply = bus.CallSync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "ListSessionsEx", sinty.VariantTuple0(), 25000)
+    match reply {
+        Ok(answer): {
+            const listed = answer.At(0)
+            var index = 0
+            while index < listed.Len() {
+                const session = listed.At(index)
+                index += 1
+                if session.At(1).Uint32() != gio.CurrentUserId() { continue }
+                sessions.Append(session.At(0).Text())
+                gio.Debug(logDomain(), "Polkit Agent: found user session " + session.At(0).Text())
+            }
+        }
+        Err(problem): gio.Debug(logDomain(), "find_all_user_sessions: " + problem)
+    }
+    if onHost { bus.Connection.Close() }
+    sessions
+}
+
+fn answerDaemon(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "CancelAuthentication" {
+        const cookie = parameters.At(0).Text()
+        const flow = agent.Edit(fn(&state agentState) Option<AuthFlow> capture(cookie) {
+            var found Option<AuthFlow> = .None
+            discard state.pending.Visit(cookie, fn(flow AuthFlow) void capture(&found) { found = .Some(AuthFlow { id = flow.id }) })
+            found
+        })
+        match flow {
+            Some(flow): {
+                flow.Withdraw()
+                call.ReturnEmpty()
+            }
+            None: call.Fail(failedError(), "No pending authentication request for cookie '" + cookie + "'")
+        }
+        return
+    }
+    beginAuthentication(call, parameters)
+}
+
+/// Picks who to authenticate: this user when offered, otherwise the first user, as a user id.
+fn chooseIdentity(identities sinty.Variant, current u32) Option<u32> {
+    var chosen Option<u32> = .None
+    var index = 0
+    while index < identities.Len() {
+        const identity = identities.At(index)
+        index += 1
+        if identity.At(0).Text() != "unix-user" { continue }
+        const value = identity.At(1).Lookup("uid") else { continue }
+        const user = value.Unboxed().Uint32()
+        if user == current return .Some(user)
+        if chosen.IsNone() { chosen = .Some(user) }
+    }
+    chosen
+}
+
+fn beginAuthentication(call sinty.Invocation, parameters sinty.Variant) void {
+    const actionId = parameters.At(0).Text()
+    const cookie = parameters.At(4).Text()
+    gio.Debug(logDomain(), "BeginAuthentication: " + actionId)
+    const user = chooseIdentity(parameters.At(5), gio.CurrentUserId()) else {
+        call.Fail(failedError(), "No identity to authenticate")
+        return
+    }
+    const name = userName(user)
+    if name == "" {
+        call.Fail(failedError(), "No user with uid " + format.U64(u64.From(user)))
+        return
+    }
+    countRequest(1)
+    const fail = call.DeferFailure()
+    const reply = call.DeferReply()
+    const kept = text.Copy(cookie)
+    const flow = StartAuthFlow(actionId, parameters.At(1).Text(), parameters.At(2).Text(), name, cookie,
+        fn(outcome FlowOutcome) void capture($fail, $reply, $kept) {
+            agent.Edit(fn(&state agentState) void capture(kept) { discard state.pending.Remove(kept) })
+            countRequest(-1)
+            match outcome {
+                Gained: reply(.Ok(sinty.VariantTuple0()))
+                Dismissed: fail(cancelledError(), "Authentication dialog was dismissed by the user")
+                Cancelled: fail(requestCancelledError(), "Authentication cancelled")
+            }
+        })
+    agent.Edit(fn(&state agentState) void capture(cookie, flow) { state.pending.Set(cookie, AuthFlow { id = flow.id }) })
+}
+
+/// Reads the account name of a user id; empty when there is none.
+fn userName(user u32) String {
+    match gio.UserNameOf(user) {
+        Some(name): name
+        None: ""
+    }
+}

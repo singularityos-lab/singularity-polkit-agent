@@ -1,0 +1,419 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// What the user did in the dialog.
+enum DialogEvent {
+    /// Typed an answer.
+    Response(String)
+    /// Prefers the password to the fingerprint.
+    PasswordRequested
+    /// Closed the dialog.
+    Cancelled
+    /// The dialog is gone because the request ended.
+    Dismissed
+}
+
+struct dialogState {
+    fingerprintMode bool
+    fingerprintState String
+    animation Option<sinty.Animation>
+    handlers sinty.HandlersOf<DialogEvent>
+}
+
+@threadlocal
+var dialogStates col.Map<dialogState> = col.NewMap<dialogState>()
+
+/// The full screen dialog that shows the conversation with PAM.
+struct AuthDialog {
+    id u64
+    shell sinty.ShellDialog
+    fingerprintPage sit.Box
+    passwordPage sit.Box
+    fingerprintBin sinty.MotionBin
+    fingerprintStatus sit.Label
+    passwordEntry sinty.EntryRow
+    authButton sit.Button
+    infoLabel sit.Label
+    errorLabel sit.Label
+    userName String
+
+    /// Another handle on the same dialog.
+    fn Share(self) AuthDialog {
+        AuthDialog {
+            id = self.id
+            shell = self.shell
+            fingerprintPage = self.fingerprintPage
+            passwordPage = self.passwordPage
+            fingerprintBin = self.fingerprintBin
+            fingerprintStatus = self.fingerprintStatus
+            passwordEntry = self.passwordEntry
+            authButton = self.authButton
+            infoLabel = self.infoLabel
+            errorLabel = self.errorLabel
+            userName = text.Copy(self.userName)
+        }
+    }
+
+    fn change(self, update fn(&dialogState) void) void {
+        const key = format.U64(self.id)
+        dialogStates.Edit(fn(&table col.Map<dialogState>) void capture(key, update) { discard table.Edit(key, update) })
+    }
+
+    fn fingerprintMode(self) bool {
+        var mode = false
+        self.change(fn(&state dialogState) void capture(&mode) { mode = state.fingerprintMode })
+        mode
+    }
+
+    fn fingerprintState(self) String {
+        var value = ""
+        self.change(fn(&state dialogState) void capture(&value) { value = text.Copy(state.fingerprintState) })
+        value
+    }
+
+    /// Calls handler for every thing the user does.
+    fn OnEvent(self, $handler fn(DialogEvent) void) void {
+        var pending Option<fn(DialogEvent) void> = .Some(handler)
+        self.change(fn(&state dialogState) void capture(&pending) {
+            match replace pending with .None {
+                Some(fresh): { discard state.handlers.Add($fresh) }
+                None: {}
+            }
+        })
+    }
+
+    fn tell(self, event DialogEvent) void {
+        var taken Option<sinty.HandlerBatchOf<DialogEvent>> = .None
+        self.change(fn(&state dialogState) void capture(&taken) { taken = .Some(state.handlers.Take()) })
+        const batch = taken else { return }
+        batch.Call(event)
+        var spent Option<sinty.HandlerBatchOf<DialogEvent>> = .Some(batch)
+        self.change(fn(&state dialogState) void capture(&spent) {
+            match replace spent with .None {
+                Some(used): { state.handlers.Restore($used) }
+                None: {}
+            }
+        })
+    }
+
+    fn authenticate(self) void {
+        if !self.authButton.GetSensitive() return
+        self.authButton.SetSensitive(false)
+        self.passwordEntry.Row.SetSensitive(false)
+        self.errorLabel.SetVisible(false)
+        self.tell(.Response(self.passwordEntry.Text()))
+    }
+
+    fn enableEntry(self, clear bool) void {
+        self.authButton.SetSensitive(true)
+        self.passwordEntry.Row.SetSensitive(true)
+        if clear { self.passwordEntry.SetText("") }
+        discard self.passwordEntry.GrabFocus()
+    }
+
+    fn showPasswordPage(self, note String) void {
+        if note != "" { self.ShowInfo(note) }
+        if !self.fingerprintMode() return
+        self.change(fn(&state dialogState) void { state.fingerprintMode = false })
+        discard sinty.Crossfade(self.fingerprintPage, self.passwordPage)
+        self.enableEntry(false)
+    }
+
+    /// Goes to the password because the fingerprint module gave up.
+    fn FallbackToPassword(self) void {
+        if self.fingerprintState() == "nomatch" {
+            self.showPasswordPage(Tr("Too many attempts. Enter your password instead."))
+            return
+        }
+        self.showPasswordPage(Tr("Enter your password."))
+    }
+
+    /// Shows what PAM asks for.
+    fn Request(self, prompt String) void {
+        const label = promptLabel(prompt)
+        const named = label == "" || text.StartsWith(gio.Utf8Strdown(label), "password")
+        const title = if named { passwordTitle(self.userName) } else { label }
+        self.passwordEntry.Action().SetTitle(title)
+        if !self.passwordEntry.Row.GetSensitive() || self.passwordEntry.Text() == "" { self.enableEntry(true) }
+    }
+
+    fn ShowInfo(self, message String) void {
+        self.infoLabel.SetLabel(message)
+        self.infoLabel.SetVisible(message != "")
+    }
+
+    fn ShowError(self, message String) void {
+        self.errorLabel.SetLabel(message)
+        self.errorLabel.SetVisible(message != "")
+    }
+
+    /// Tells that this attempt was refused.
+    fn Failed(self, message String) void {
+        if self.fingerprintMode() {
+            self.SetFingerprintState("nomatch", "")
+            return
+        }
+        self.ShowError(if message != "" { text.Copy(message) } else { Tr("Authentication failed. Try again.") })
+        self.enableEntry(true)
+    }
+
+    fn Succeeded(self) void {
+        if self.fingerprintMode() { self.SetFingerprintState("match", "") }
+    }
+
+    /// Shows what the fingerprint reader reports.
+    fn SetFingerprintState(self, state String, detail String) void {
+        if !self.fingerprintMode() return
+        const before = self.fingerprintState()
+        if state == "ready" && (before == "nomatch" || before == "retry") return
+        self.change(fn(&held dialogState) void capture(state) { held.fingerprintState = text.Copy(state) })
+        const status = self.fingerprintStatus
+        status.RemoveCssClass("error")
+        status.RemoveCssClass("success")
+        const message = self.moveFingerprint(state, detail)
+        if status.GetLabel() == message return
+        status.SetLabel(message)
+        status.SetOpacity(0.0)
+        discard sinty.Tween(sinty.WidgetProperties(status), "opacity", 1.0, sinty.DurationMs(.Small), .Enter)
+    }
+
+    fn moveFingerprint(self, state String, detail String) String {
+        const bin = self.fingerprintBin
+        if state == "scanning" {
+            discard sinty.SpringTo(bin, "scale", 0.92, .Snappy, .None)
+            return Tr("Reading your fingerprint")
+        }
+        if state == "retry" {
+            discard sinty.SpringTo(bin, "scale", 1.0, .Bouncy, .None)
+            discard sinty.SpringTo(bin, "translate-y", 0.0, .Bouncy, .Some(-260.0))
+            return retryText(detail)
+        }
+        if state == "nomatch" {
+            self.fingerprintStatus.AddCssClass("error")
+            discard sinty.SpringTo(bin, "scale", 1.0, .Snappy, .None)
+            discard sinty.SpringTo(bin, "translate-x", 0.0, .Bouncy, .Some(-900.0))
+            return Tr("No match. Try again.")
+        }
+        if state == "match" {
+            self.fingerprintStatus.AddCssClass("success")
+            discard sinty.SpringTo(bin, "scale", 1.0, .Bouncy, .Some(3.0))
+            return Tr("Fingerprint recognized")
+        }
+        discard sinty.SpringTo(bin, "scale", 1.0, .Snappy, .None)
+        Tr("Touch the fingerprint reader")
+    }
+
+    fn animate(self, from f64, to f64, milliseconds u32, easing sinty.Easing, $done fn() void) void {
+        var before Option<sinty.Animation> = .None
+        self.change(fn(&state dialogState) void capture(&before) { before = replace state.animation with .None })
+        match before {
+            Some(running): running.Skip()
+            None: {}
+        }
+        const window = self.shell.Window
+        const animation = sinty.NewTimedAnimation(from, to, milliseconds, easing)
+        animation.Drive(window.AsWidget())
+        animation.OnValue(fn(value f64) void capture(window) { window.SetOpacity(value) })
+        const dialog = self.Share()
+        animation.OnDone(fn() void capture($dialog, $done) {
+            dialog.change(fn(&state dialogState) void { state.animation = .None })
+            done()
+        })
+        var pending Option<sinty.Animation> = .Some(animation.Share())
+        self.change(fn(&state dialogState) void capture(&pending) { state.animation = replace pending with .None })
+        animation.Play()
+    }
+
+    /// Fades the dialog in.
+    fn Open(self) void {
+        const dialog = self.Share()
+        self.shell.Window.SetOpacity(0.0)
+        self.animate(0.0, 1.0, 160, .EaseOutCubic, fn() void capture($dialog) {
+            if !dialog.fingerprintMode() { discard dialog.passwordEntry.GrabFocus() }
+        })
+        self.shell.Window.Present()
+        if !self.fingerprintMode() { discard self.passwordEntry.GrabFocus() }
+    }
+
+    fn animateOut(self, cancelled bool) void {
+        const dialog = self.Share()
+        self.animate(1.0, 0.0, 120, .EaseInCubic, fn() void capture($dialog, cancelled) {
+            dialog.shell.Window.SetVisible(false)
+            if cancelled {
+                dialog.tell(.Cancelled)
+                return
+            }
+            dialog.tell(.Dismissed)
+        })
+    }
+
+    /// Closes the dialog because the request ended.
+    fn Dismiss(self) void { self.animateOut(false) }
+
+    fn Destroy(self) void { self.shell.Window.Destroy() }
+}
+
+/// Cleans a PAM prompt for use as a title.
+fn promptLabel(prompt String) String {
+    const label = gio.StrStrip(prompt)
+    if !text.EndsWith(label, ":") return label
+    gio.StrStrip(texts.Slice(label, 0, text.ByteLen(label) - 1))
+}
+
+fn passwordTitle(userName String) String { i18n.Fill1(Tr("Password for %s"), userName) }
+
+fn retryText(detail String) String {
+    if detail == "verify-swipe-too-short" return Tr("That was too quick. Touch the reader again.")
+    if detail == "verify-finger-not-centered" return Tr("Center your finger on the reader")
+    if detail == "verify-remove-and-retry" return Tr("Lift your finger and touch the reader again")
+    if detail == "verify-retry-scan" || detail == "" return Tr("Touch the reader again")
+    text.Copy(detail)
+}
+
+fn wrapped(value String, width i32) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetWrap(true)
+    label.SetMaxWidthChars(width)
+    label.SetJustify(.Center)
+    label
+}
+
+fn appendHeader(page sit.Box, message String) void {
+    const title = sit.NewLabel(Tr("Authentication Required"))
+    title.AddCssClass("title-2")
+    page.Append(title)
+    const body = wrapped(message, 42)
+    body.AddCssClass("dim-label")
+    page.Append(body)
+}
+
+fn pillButton(label String, width i32) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("pill")
+    if width > 0 { button.SetSizeRequest(width, -1) }
+    button
+}
+
+/// Builds the dialog over the whole screen, on the fingerprint or on the password.
+fn NewAuthDialog(
+    application sinty.Application, message String, iconName String, userName String, fingerprint bool
+) AuthDialog {
+    const shell = sinty.NewAnchoredShellDialog(.Some(application.Native), true, true, true, true)
+    shell.Window.AddCssClass("auth-dialog")
+
+    const box = sit.NewBox(.Vertical, 0)
+    box.SetHalign(.Center)
+    box.SetValign(.Center)
+    box.AddCssClass("power-card")
+    box.SetMarginTop(28)
+    box.SetMarginBottom(24)
+    box.SetMarginStart(40)
+    box.SetMarginEnd(40)
+    shell.ContentBox().Append(box)
+
+    const fingerprintPage = sit.NewBox(.Vertical, 16)
+    var names = col.NewVec<String>()
+    names.Push("auth-fingerprint")
+    names.Push("fingerprint-symbolic")
+    names.Push("auth-fingerprint-symbolic")
+    const reader = sit.NewImageFromGicon(.Themed(gio.NewThemedIconFromNames(names)))
+    reader.SetPixelSize(96)
+    const fingerprintBin = sinty.NewMotionBin(reader)
+    fingerprintBin.Widget.SetHalign(.Center)
+    fingerprintBin.Widget.SetMarginBottom(4)
+    fingerprintPage.Append(fingerprintBin.Widget)
+    appendHeader(fingerprintPage, message)
+    const fingerprintStatus = wrapped(Tr("Touch the fingerprint reader"), 36)
+    fingerprintStatus.AddCssClass("title-4")
+    fingerprintStatus.AddCssClass("auth-fingerprint-status")
+    fingerprintStatus.SetMarginTop(4)
+    fingerprintPage.Append(fingerprintStatus)
+    const fingerprintButtons = sit.NewBox(.Horizontal, 12)
+    fingerprintButtons.SetHalign(.Center)
+    fingerprintButtons.SetMarginTop(8)
+    fingerprintPage.Append(fingerprintButtons)
+    const fingerprintCancel = pillButton(Tr("Cancel"), 120)
+    fingerprintButtons.Append(fingerprintCancel)
+    const usePassword = pillButton(Tr("Use Password Instead"), 0)
+    fingerprintButtons.Append(usePassword)
+
+    const passwordPage = sit.NewBox(.Vertical, 16)
+    var safeIcon = "dialog-password"
+    if iconName != "" {
+        match sit.DisplayGetDefault() {
+            Some(display): {
+                if sit.IconThemeGetForDisplay(display).HasIcon(iconName) { safeIcon = text.Copy(iconName) }
+            }
+            None: {}
+        }
+    }
+    const icon = sit.NewImageFromIconName(safeIcon)
+    icon.SetPixelSize(64)
+    passwordPage.Append(icon)
+    appendHeader(passwordPage, message)
+    const infoLabel = wrapped("", 42)
+    infoLabel.SetVisible(false)
+    passwordPage.Append(infoLabel)
+    const group = sinty.NewPreferencesGroup("")
+    const passwordEntry = sinty.NewPasswordRow(passwordTitle(userName), "")
+    group.AddRow(passwordEntry.Row)
+    passwordPage.Append(group.Root)
+    const errorLabel = wrapped("", 42)
+    errorLabel.AddCssClass("error")
+    errorLabel.SetVisible(false)
+    passwordPage.Append(errorLabel)
+    const passwordButtons = sit.NewBox(.Horizontal, 12)
+    passwordButtons.SetHalign(.Center)
+    passwordPage.Append(passwordButtons)
+    const passwordCancel = pillButton(Tr("Cancel"), 120)
+    passwordButtons.Append(passwordCancel)
+    const authButton = pillButton(Tr("Authenticate"), 140)
+    authButton.AddCssClass("suggested-action")
+    passwordButtons.Append(authButton)
+
+    box.Append(fingerprintPage)
+    box.Append(passwordPage)
+    fingerprintPage.SetVisible(fingerprint)
+    passwordPage.SetVisible(!fingerprint)
+
+    const dialog = AuthDialog {
+        id = sinty.NewStateId()
+        shell = shell
+        fingerprintPage = fingerprintPage
+        passwordPage = passwordPage
+        fingerprintBin = fingerprintBin
+        fingerprintStatus = fingerprintStatus
+        passwordEntry = passwordEntry
+        authButton = authButton
+        infoLabel = infoLabel
+        errorLabel = errorLabel
+        userName = text.Copy(userName)
+    }
+    const key = format.U64(dialog.id)
+    dialogStates.Edit(fn(&table col.Map<dialogState>) void capture(key, fingerprint) {
+        table.Set(key, dialogState { fingerprintMode = fingerprint fingerprintState = "" animation = .None handlers = sinty.NewHandlersOf<DialogEvent>() })
+    })
+    const closing = dialog.Share()
+    shell.OverrideCloseDialog(fn() void capture($closing) { closing.animateOut(true) })
+    discard fingerprintCancel.OnClicked(fn() void capture(shell) { shell.CloseDialog() })
+    discard passwordCancel.OnClicked(fn() void capture(shell) { shell.CloseDialog() })
+    const preferring = dialog.Share()
+    discard usePassword.OnClicked(fn() void capture($preferring) {
+        preferring.showPasswordPage("")
+        preferring.tell(.PasswordRequested)
+    })
+    const typed = dialog.Share()
+    passwordEntry.OnEntryActivated(fn() void capture($typed) { typed.authenticate() })
+    const pressed = dialog.Share()
+    discard authButton.OnClicked(fn() void capture($pressed) { pressed.authenticate() })
+    shell.Window.SetVisible(false)
+    dialog
+}

@@ -1,0 +1,152 @@
+package main
+
+import linux
+import sinty
+import sinty.i18n
+import sit
+import std.text
+import texts
+
+struct helperState {
+    dialog Option<AuthDialog>
+    done bool
+}
+
+@threadlocal
+var helper helperState = helperState { dialog = .None done = false }
+
+fn currentDialog() Option<AuthDialog> {
+    helper.With(fn(state helperState) Option<AuthDialog> {
+        sinty.CloneOption<AuthDialog>(state.dialog, fn(dialog AuthDialog) AuthDialog { dialog.Share() })
+    })
+}
+
+fn argumentAt(arguments texts.List, index i32, fallback String) String {
+    if arguments.Len() > index return arguments.At(index)
+    text.Copy(fallback)
+}
+
+fn finish(application sinty.Application) void {
+    const first = helper.Edit(fn(&state helperState) bool {
+        const running = !state.done
+        state.done = true
+        running
+    })
+    if !first return
+    match currentDialog() {
+        Some(dialog): dialog.Destroy()
+        None: {}
+    }
+    application.Native.Quit()
+}
+
+fn readCommands(agent sinty.CommandProcess) void {
+    const kept = agent.Clone()
+    agent.ReadLine(fn(line Option<String>) void capture($kept) {
+        const done = helper.Edit(fn(&state helperState) bool { state.done })
+        if done return
+        const dialog = currentDialog() else { return }
+        match line {
+            Some(content): {
+                obey(dialog, content)
+                readCommands(kept)
+            }
+            None: dialog.Dismiss()
+        }
+    })
+}
+
+/// A line of the agent split at its first space.
+struct agentCommand {
+    name String
+    rest String
+}
+
+fn commandOf(line String) agentCommand {
+    const halves = texts.Cut(line, " ")
+    if !halves.Found return agentCommand { name = text.Copy(line) rest = "" }
+    agentCommand { name = text.Copy(halves.Before) rest = text.Copy(halves.After) }
+}
+
+fn obey(dialog AuthDialog, line String) void {
+    const command = commandOf(line)
+    if command.name == "fp" {
+        const state = commandOf(command.rest)
+        dialog.SetFingerprintState(state.name, state.rest)
+        return
+    }
+    if command.name == "request" {
+        const size = text.ByteLen(command.rest)
+        dialog.Request(if size > 2 { texts.Slice(command.rest, 2, size) } else { "" })
+        return
+    }
+    if command.name == "fallback" {
+        dialog.FallbackToPassword()
+        return
+    }
+    if command.name == "info" {
+        dialog.ShowInfo(command.rest)
+        return
+    }
+    if command.name == "error" {
+        dialog.ShowError(command.rest)
+        return
+    }
+    if command.name == "failed" {
+        dialog.Failed(command.rest)
+        return
+    }
+    if command.name == "success" { dialog.Succeeded() }
+}
+
+fn openDialog(application sinty.Application, arguments texts.List) void {
+    if !currentDialog().IsNone() return
+    const input = linux.Duplicate(0) else { -1 }
+    const output = linux.Duplicate(1) else { -1 }
+    const agent = sinty.AdoptCommandStreams(input, output)
+    const dialog = NewAuthDialog(
+        application,
+        argumentAt(arguments, 2, "Authentication required"),
+        argumentAt(arguments, 3, ""),
+        argumentAt(arguments, 4, "root"),
+        argumentAt(arguments, 5, "") == "fingerprint"
+    )
+    helper.Edit(fn(&state helperState) void capture(dialog) { state.dialog = .Some(dialog.Share()) })
+    const answers = agent.Clone()
+    dialog.OnEvent(fn(event DialogEvent) void capture($answers, application) {
+        match event {
+            Response(answer): { discard answers.WriteText("response " + answer + "\n") }
+            PasswordRequested: { discard answers.WriteText("password\n") }
+            Cancelled: {
+                discard answers.WriteText("cancel\n")
+                finish(application)
+            }
+            Dismissed: finish(application)
+        }
+    })
+    dialog.Open()
+    readCommands(agent)
+}
+
+fn activateCode() u64 { 1 }
+
+fn main(args [String]) i32 {
+    discard linux.IgnoreBrokenPipes()
+    i18n.SetLocale("singularity-polkit-agent", i18n.ProgramLocaleDirectory())
+    var arguments = texts.NewList()
+    arguments.Append("singularity-polkit-auth-helper")
+    for argument in args { arguments.Append(text.Copy(argument)) }
+    const identifier = "dev.sinty.PolkitAuthHelper"
+    const runtime = sinty.Start(identifier, "")
+    const application = sinty.NewApplication(identifier, runtime.Emitter(), false, activateCode(), activateCode() + 1)
+    var program = texts.NewList()
+    program.Append("singularity-polkit-auth-helper")
+    sinty.RunApplication($application, program, fn(application sinty.Application) i32 capture($runtime, $arguments) {
+        application.Native.Hold()
+        while true {
+            const event = runtime.Next() else { break }
+            if event.Code == activateCode() || event.Code == activateCode() + 1 { openDialog(application, arguments) }
+        }
+        0
+    })
+}

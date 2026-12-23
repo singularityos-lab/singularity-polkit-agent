@@ -1,0 +1,23 @@
+package main
+
+import std.text
+
+test "a line is split at the first space only" {
+    const command = commandOf("fp retry verify-swipe-too-short")
+    expect(command.name == "fp")
+    expect(command.rest == "retry verify-swipe-too-short")
+    const bare = commandOf("success")
+    expect(bare.name == "success")
+    expect(bare.rest == "")
+}
+
+test "a prompt becomes a title without its colon" {
+    expect(promptLabel("Password: ") == "Password")
+    expect(promptLabel("  Verification code :") == "Verification code")
+    expect(promptLabel("PIN") == "PIN")
+    expect(promptLabel("") == "")
+}
+
+test "an unknown reader message is shown as it is" {
+    expect(retryText("Clean the reader") == "Clean the reader")
+}

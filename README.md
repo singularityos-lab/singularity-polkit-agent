@@ -9,9 +9,8 @@ A lightweight Polkit authentication agent for the [Singularity Desktop Environme
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) ≥ 1.0
-- [Vala](https://vala.dev/) compiler
-- GTK4
-- polkit-gobject-1
+- [Foundation](https://github.com/foundation-lang) SDK
+- polkit, for the daemon and its `polkit-agent-helper-1`
 - [libsingularity](https://github.com/singularityos-lab/libsingularity)
 
 ## Build & Install
@@ -25,7 +24,7 @@ meson install -C build
 ## How authentication works
 
 The agent never decides by itself whether a user is authenticated. For every
-request it opens a `PolkitAgent.Session`, which runs polkit's own
+request it opens a session, which runs polkit's own
 `polkit-agent-helper-1` (spawned setuid, or reached through
 `/run/polkit/agent-helper.socket`). The helper runs the `polkit-1` PAM stack and
 reports the result straight to polkitd. The dialog only renders the PAM

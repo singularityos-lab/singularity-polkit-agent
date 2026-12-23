@@ -1,0 +1,9 @@
+package main
+
+import sinty.i18n
+
+/// The text domain of the application.
+fn TextDomain() String { "singularity-polkit-agent" }
+
+/// Translates a message of the application.
+fn Tr(message String) String { i18n.TrIn(TextDomain(), message) }

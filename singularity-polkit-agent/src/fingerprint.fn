@@ -1,0 +1,213 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn fingerprintService() String { "net.reactivated.Fprint" }
+
+fn fingerprintInterface() String { "net.reactivated.Fprint.Device" }
+
+/// What the fingerprint reader reports; it only decides what the dialog shows.
+enum FingerprintEvent {
+    /// The reader waits for a finger.
+    Started
+    /// A finger touches or leaves the reader.
+    Present(bool)
+    /// One reading ended with this result.
+    Status(String)
+}
+
+struct watchState {
+    subscriptions col.Vec<u32>
+    claimed bool
+    active bool
+    seenVerify bool
+}
+
+@threadlocal
+var watchStates col.Map<watchState> = col.NewMap<watchState>()
+
+/// Follows the fingerprint reader while a request is open.
+struct FingerprintWatch {
+    id u64
+    bus sinty.Bus
+    device String
+
+    fn Clone(self) FingerprintWatch {
+        FingerprintWatch { id = self.id bus = self.bus.Share() device = text.Copy(self.device) }
+    }
+
+    fn change(self, update fn(&watchState) void) void {
+        const key = format.U64(self.id)
+        watchStates.Edit(fn(&table col.Map<watchState>) void capture(key, update) { discard table.Edit(key, update) })
+    }
+
+    /// Tells whether events are still wanted.
+    fn Active(self) bool {
+        var active = false
+        self.change(fn(&state watchState) void capture(&active) { active = state.active })
+        active
+    }
+
+    fn SetActive(self, active bool) void {
+        self.change(fn(&state watchState) void capture(active) { state.active = active })
+    }
+
+    /// Tells whether the reader reported any verification.
+    fn SeenVerify(self) bool {
+        var seen = false
+        self.change(fn(&state watchState) void capture(&seen) { seen = state.seenVerify })
+        seen
+    }
+
+    fn claimed(self) bool {
+        var claimed = false
+        self.change(fn(&state watchState) void capture(&claimed) { claimed = state.claimed })
+        claimed
+    }
+
+    /// Takes the reader so that the next session cannot use it and asks for the password.
+    fn Block(self, $done fn() void) void {
+        self.claim(0, sinty.NewCallback<bool>(fn(finished bool) void capture($done) {
+            discard finished
+            done()
+        }))
+    }
+
+    fn claim(self, attempt i32, done sinty.Callback<bool>) void {
+        if self.claimed() || attempt >= 20 {
+            done.Call(true)
+            return
+        }
+        const watch = self.Clone()
+        const held = done.Clone()
+        self.bus.Call(fingerprintService(), self.device, fingerprintInterface(), "Claim",
+            sinty.VariantTuple1(sinty.VariantText("")), 2000,
+            fn(reply Option<sinty.Variant>, problem String) void capture($watch, attempt, $held) {
+                if !reply.IsNone() {
+                    watch.change(fn(&state watchState) void { state.claimed = true })
+                    held.Call(true)
+                    return
+                }
+                gio.Debug(logDomain(), "Fingerprint claim attempt " + format.I32(attempt) + ": " + problem)
+                claimLater(watch, attempt + 1, held.Clone())
+            })
+    }
+
+    /// Gives the reader back and stops listening.
+    fn Release(self) void {
+        if self.claimed() {
+            self.change(fn(&state watchState) void { state.claimed = false })
+            self.bus.Call(fingerprintService(), self.device, fingerprintInterface(), "Release",
+                sinty.VariantTuple0(), 2000, fn(reply Option<sinty.Variant>, problem String) void {
+                    discard reply
+                    discard problem
+                })
+        }
+        var held = col.NewVec<u32>()
+        self.change(fn(&state watchState) void capture(&held) { held = replace state.subscriptions with col.NewVec<u32>() })
+        while held.Len() > 0 { self.bus.Unsubscribe(held.RemoveAt(0)) }
+    }
+}
+
+fn claimLater(watch FingerprintWatch, attempt i32, $done sinty.Callback<bool>) void {
+    const kept = watch.Clone()
+    discard sit.AddTimeout(0, 150, fn() bool capture($kept, attempt, $done) {
+        kept.claim(attempt, done)
+        false
+    })
+}
+
+/// Finds the reader of this computer when the user has enrolled fingers.
+fn ProbeFingerprint(user String, $found fn(Option<FingerprintWatch>) void) void {
+    const done = sinty.NewCallback<Option<FingerprintWatch>>($found)
+    const system = sinty.SystemBus() else {
+        done.Call(.None)
+        return
+    }
+    const name = text.Copy(user)
+    const bus = system.Share()
+    system.Call(fingerprintService(), "/net/reactivated/Fprint/Manager", "net.reactivated.Fprint.Manager",
+        "GetDefaultDevice", sinty.VariantTuple0(), 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($name, $bus, $done) {
+            match reply {
+                Some(device): {
+                    if device.TypeString() == "(o)" {
+                        probeFingers(bus, device.At(0).Text(), name, done)
+                        return
+                    }
+                }
+                None: gio.Debug(logDomain(), "Fingerprint unavailable: " + problem)
+            }
+            done.Call(.None)
+        })
+}
+
+fn probeFingers(bus sinty.Bus, device String, user String, done sinty.Callback<Option<FingerprintWatch>>) void {
+    const kept = bus.Share()
+    const told = done.Clone()
+    const path = text.Copy(device)
+    bus.Call(fingerprintService(), device, fingerprintInterface(), "ListEnrolledFingers",
+        sinty.VariantTuple1(sinty.VariantText(user)), 2000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($kept, $path, $told) {
+            var enrolled = false
+            match reply {
+                Some(fingers): { enrolled = fingers.TypeString() == "(as)" && fingers.At(0).Len() > 0 }
+                None: gio.Debug(logDomain(), "Fingerprint unavailable: " + problem)
+            }
+            if !enrolled {
+                told.Call(.None)
+                return
+            }
+            const id = sinty.NewStateId()
+            const key = format.U64(id)
+            watchStates.Edit(fn(&table col.Map<watchState>) void capture(key) {
+                table.Set(key, watchState { subscriptions = col.NewVec<u32>() claimed = false active = true seenVerify = false })
+            })
+            told.Call(.Some(FingerprintWatch { id = id bus = kept.Share() device = text.Copy(path) }))
+        })
+}
+
+/// Starts to report what the reader does.
+fn FollowFingerprint(watch FingerprintWatch, $heard fn(FingerprintEvent) void) void {
+    const handler = sinty.NewCallback<FingerprintEvent>($heard)
+    const selectedWatch = watch.Clone()
+    const selectedHandler = handler.Clone()
+    const selected = watch.bus.Subscribe(fingerprintService(), fingerprintInterface(), "VerifyFingerSelected",
+        watch.device, "", fn(sender String, parameters sinty.Variant) void capture($selectedWatch, $selectedHandler) {
+            discard sender
+            discard parameters
+            if !selectedWatch.Active() return
+            selectedWatch.change(fn(&state watchState) void { state.seenVerify = true })
+            selectedHandler.Call(.Started)
+        })
+    const statusWatch = watch.Clone()
+    const statusHandler = handler.Clone()
+    const status = watch.bus.Subscribe(fingerprintService(), fingerprintInterface(), "VerifyStatus",
+        watch.device, "", fn(sender String, parameters sinty.Variant) void capture($statusWatch, $statusHandler) {
+            discard sender
+            if !statusWatch.Active() || parameters.TypeString() != "(sb)" return
+            statusWatch.change(fn(&state watchState) void { state.seenVerify = true })
+            statusHandler.Call(.Status(parameters.At(0).Text()))
+        })
+    const presentWatch = watch.Clone()
+    const presentHandler = handler
+    const present = watch.bus.Subscribe(fingerprintService(), "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        watch.device, fingerprintInterface(),
+        fn(sender String, parameters sinty.Variant) void capture($presentWatch, $presentHandler) {
+            discard sender
+            if !presentWatch.Active() || parameters.TypeString() != "(sa{sv}as)" return
+            const value = parameters.At(1).Lookup("finger-present") else { return }
+            if value.TypeString() != "b" return
+            presentHandler.Call(.Present(value.Bool()))
+        })
+    watch.change(fn(&state watchState) void capture(selected, status, present) {
+        state.subscriptions.Push($selected)
+        state.subscriptions.Push($status)
+        state.subscriptions.Push($present)
+    })
+}

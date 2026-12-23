@@ -1,0 +1,234 @@
+package main
+
+import linux
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+extern c fn endSocket(descriptor i32, how i32) i32 as shutdown
+
+/// What the authentication helper of polkit says.
+enum SessionEvent {
+    /// Asks for an answer that may not be shown while typed.
+    AskSecret(String)
+    /// Asks for an answer that may be shown while typed.
+    AskOpen(String)
+    /// Informs the user.
+    Info(String)
+    /// Tells the user about a problem.
+    Problem(String)
+    /// Ends the session: true only when the user is authenticated.
+    Completed(bool)
+}
+
+/// Where the rights helper that comes with polkit listens or lies; it alone runs PAM and answers the daemon.
+struct rightsHelper {
+    socket String
+    places texts.List
+}
+
+fn installedHelper() rightsHelper {
+    var places = texts.NewList()
+    places.Append("/usr/lib/polkit-1/polkit-agent-helper-1")
+    places.Append("/usr/libexec/polkit-agent-helper-1")
+    places.Append("/usr/lib/policykit-1/polkit-agent-helper-1")
+    rightsHelper { socket = "/run/polkit/agent-helper.socket" places = places }
+}
+
+@threadlocal
+var rights rightsHelper = installedHelper()
+
+fn helperSocket() String { rights.With(fn(helper rightsHelper) String { text.Copy(helper.socket) }) }
+
+fn helperProgram() String {
+    rights.With(fn(helper rightsHelper) String {
+        var index = 0
+        while index < helper.places.Len() {
+            const place = helper.places.At(index)
+            index += 1
+            if gio.FileTest(place, gio.FileTestExists()) return place
+        }
+        helper.places.At(0)
+    })
+}
+
+@threadlocal
+var liveSessions col.Map<bool> = col.NewMap<bool>()
+
+/// One conversation with the authentication helper of polkit.
+struct PolkitSession {
+    id u64
+    socket i32
+    process sinty.CommandProcess
+
+    fn Clone(self) PolkitSession {
+        PolkitSession { id = self.id socket = self.socket process = self.process.Clone() }
+    }
+
+    /// Sends the answer to the last question.
+    fn Respond(self, answer String) void {
+        const line = if text.EndsWith(answer, "\n") { text.Copy(answer) } else { answer + "\n" }
+        discard self.process.WriteText(line)
+    }
+
+    /// Ends the conversation; no event follows.
+    fn Cancel(self) void {
+        if !endSession(self.id) return
+        self.stop()
+    }
+
+    fn stop(self) void {
+        if self.socket >= 0 {
+            // SAFETY: the descriptor stays open until the process handle that owns it is dropped.
+            unsafe { discard endSocket(self.socket, 2) }
+            return
+        }
+        self.process.Terminate()
+    }
+
+    fn listen(self, heard sinty.Callback<SessionEvent>) void {
+        const session = self.Clone()
+        const handler = heard.Clone()
+        self.process.ReadLine(fn(line Option<String>) void capture($session, $handler) {
+            if !sessionLives(session.id) return
+            const event = match line {
+                Some(content): sessionEvent(unescaped(content))
+                None: {
+                    gio.Warning(logDomain(), "Error reading line from helper: nothing to read")
+                    SessionEvent.Completed(false)
+                }
+            }
+            if finishes(event) {
+                discard endSession(session.id)
+                session.stop()
+                handler.Call(event)
+                return
+            }
+            handler.Call(event)
+            if sessionLives(session.id) { session.listen(handler) }
+        })
+    }
+}
+
+fn sessionLives(id u64) bool {
+    const key = format.U64(id)
+    liveSessions.Edit(fn(&table col.Map<bool>) bool capture(key) { table.Has(key) })
+}
+
+fn endSession(id u64) bool {
+    const key = format.U64(id)
+    liveSessions.Edit(fn(&table col.Map<bool>) bool capture(key) { !table.Remove(key).IsNone() })
+}
+
+fn finishes(event SessionEvent) bool {
+    match event {
+        Completed(gained): {
+            discard gained
+            true
+        }
+        _: false
+    }
+}
+
+fn rest(line String, prefix String) String {
+    texts.Slice(line, text.ByteLen(prefix), text.ByteLen(line))
+}
+
+/// Reads one line of the helper; an unknown line ends the session without authentication.
+fn sessionEvent(line String) SessionEvent {
+    if text.StartsWith(line, "PAM_PROMPT_ECHO_OFF ") return .AskSecret(rest(line, "PAM_PROMPT_ECHO_OFF "))
+    if text.StartsWith(line, "PAM_PROMPT_ECHO_ON ") return .AskOpen(rest(line, "PAM_PROMPT_ECHO_ON "))
+    if text.StartsWith(line, "PAM_ERROR_MSG ") return .Problem(rest(line, "PAM_ERROR_MSG "))
+    if text.StartsWith(line, "PAM_TEXT_INFO ") return .Info(rest(line, "PAM_TEXT_INFO "))
+    if text.StartsWith(line, "SUCCESS") return .Completed(true)
+    if text.StartsWith(line, "FAILURE") return .Completed(false)
+    gio.Warning(logDomain(), "Unknown line '" + line + "' from helper")
+    .Completed(false)
+}
+
+fn escapedByte(letter u64) u64 {
+    if letter == 98 return 8
+    if letter == 102 return 12
+    if letter == 110 return 10
+    if letter == 114 return 13
+    if letter == 116 return 9
+    if letter == 118 return 11
+    letter
+}
+
+/// g_strcompress: turns the escapes of the helper back into the characters they stand for.
+fn unescaped(line String) String {
+    const source = bytes.FromText(line)
+    const size = source.Len() else { return "" }
+    const opened = bytes.NewBuilder(size + 1) else { return "" }
+    var out = opened
+    var index u64 = 0
+    while index < size {
+        const current = source.At(index) else { break }
+        index += 1
+        if current != 92 || index >= size {
+            discard out.WriteByte(current)
+            continue
+        }
+        const next = source.At(index) else { break }
+        if next < 48 || next > 55 {
+            index += 1
+            discard out.WriteByte(escapedByte(next))
+            continue
+        }
+        var value u64 = 0
+        var digits = 0
+        while digits < 3 && index < size {
+            const digit = source.At(index) else { break }
+            if digit < 48 || digit > 55 break
+            value = value * 8 + digit - 48
+            index += 1
+            digits += 1
+        }
+        discard out.WriteByte(value & 255)
+    }
+    const done = out.Finish() else { return "" }
+    const plain = done.Text() else { return text.Copy(line) }
+    plain
+}
+
+/// Starts the helper for a user; the cookie goes through its input, where other processes cannot see it.
+fn StartPolkitSession(user String, cookie String, $heard fn(SessionEvent) void) Result<PolkitSession, String> {
+    var opened Option<sinty.CommandProcess> = .None
+    var socket = -1
+    if gio.FileTest(helperSocket(), gio.FileTestExists()) {
+        match linux.ConnectLocal(helperSocket(), 0) {
+            Ok(descriptor): {
+                socket = descriptor
+                const twin = linux.Duplicate(descriptor) else { -1 }
+                const process = sinty.AdoptCommandStreams(descriptor, twin)
+                discard process.WriteText(user + "\n")
+                opened = .Some($process)
+            }
+            Err(problem): gio.Warning(logDomain(), "Cannot connect to helper via " + helperSocket() +
+                ", falling back to spawn suid helper instead: " + linux.Describe(problem))
+        }
+    }
+    if opened.IsNone() {
+        var words = texts.NewList()
+        words.Append(helperProgram())
+        words.Append(text.Copy(user))
+        const started = sinty.LaunchCommand(sinty.CommandList(words), .Control) else problem {
+            return .Err("Cannot spawn helper: " + problem)
+        }
+        opened = .Some($started)
+    }
+    const process = opened else { return .Err("Cannot spawn helper") }
+    discard process.WriteText(cookie + "\n")
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    liveSessions.Edit(fn(&table col.Map<bool>) void capture(key) { table.Set(key, true) })
+    const session = PolkitSession { id = id socket = socket process = $process }
+    const handler = sinty.NewCallback<SessionEvent>($heard)
+    session.listen(handler)
+    .Ok(session)
+}
