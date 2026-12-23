@@ -70,6 +70,19 @@ struct FingerprintWatch {
         claimed
     }
 
+    fn released(self) bool {
+        const key = format.U64(self.id)
+        watchStates.With(fn(table col.Map<watchState>) bool capture(key) { !table.Has(key) })
+    }
+
+    fn giveBack(self) void {
+        self.bus.Call(fingerprintService(), self.device, fingerprintInterface(), "Release",
+            sinty.VariantTuple0(), 2000, fn(reply Option<sinty.Variant>, problem String) void {
+                discard reply
+                discard problem
+            })
+    }
+
     /// Takes the reader so that the next session cannot use it and asks for the password.
     fn Block(self, $done fn() void) void {
         self.claim(0, sinty.NewCallback<bool>(fn(finished bool) void capture($done) {
@@ -79,7 +92,7 @@ struct FingerprintWatch {
     }
 
     fn claim(self, attempt i32, done sinty.Callback<bool>) void {
-        if self.claimed() || attempt >= 20 {
+        if self.claimed() || attempt >= 20 || self.released() {
             done.Call(true)
             return
         }
@@ -89,6 +102,7 @@ struct FingerprintWatch {
             sinty.VariantTuple1(sinty.VariantText("")), 2000,
             fn(reply Option<sinty.Variant>, problem String) void capture($watch, attempt, $held) {
                 if !reply.IsNone() {
+                    if watch.released() { watch.giveBack() }
                     watch.change(fn(&state watchState) void { state.claimed = true })
                     held.Call(true)
                     return
@@ -102,15 +116,13 @@ struct FingerprintWatch {
     fn Release(self) void {
         if self.claimed() {
             self.change(fn(&state watchState) void { state.claimed = false })
-            self.bus.Call(fingerprintService(), self.device, fingerprintInterface(), "Release",
-                sinty.VariantTuple0(), 2000, fn(reply Option<sinty.Variant>, problem String) void {
-                    discard reply
-                    discard problem
-                })
+            self.giveBack()
         }
         var held = col.NewVec<u32>()
         self.change(fn(&state watchState) void capture(&held) { held = replace state.subscriptions with col.NewVec<u32>() })
         while held.Len() > 0 { self.bus.Unsubscribe(held.RemoveAt(0)) }
+        const key = format.U64(self.id)
+        watchStates.Edit(fn(&table col.Map<watchState>) void capture(key) { discard table.Remove(key) })
     }
 }
 
