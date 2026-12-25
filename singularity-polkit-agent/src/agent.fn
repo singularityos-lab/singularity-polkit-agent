@@ -34,7 +34,8 @@ struct agentState {
     active i32
     pending col.Map<AuthFlow>
     exported Option<own sinty.Export>
-    subject Option<sinty.Variant>
+    /// The sessions told to the daemon; an empty name is this process.
+    sessions texts.List
     registered bool
     changed Option<sinty.Callback<bool>>
 }
@@ -44,7 +45,7 @@ var agent agentState = agentState {
     active = 0
     pending = col.NewMap<AuthFlow>()
     exported = .None
-    subject = .None
+    sessions = texts.NewList()
     registered = false
     changed = .None
 }
@@ -134,44 +135,42 @@ fn RegisterAgent() void {
         index += 1
         if !sessions.Contains(session) { sessions.Append($session) }
     }
-    if sessions.Len() == 0 {
-        match registerFor(system, processSubject()) {
-            Ok: gio.Debug(logDomain(), "Polkit Agent: registered via UnixProcess (fallback)")
-            Err(problem): gio.Warning(logDomain(), "Failed to register Polkit Agent: " + problem)
-        }
+    if sessions.Len() == 0 { sessions.Append("") }
+    const held = system.Export(agentPath(), agentXml(), agentInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void { answerDaemon(call, parameters) }) else problem {
+        gio.Warning(logDomain(), "Failed to register Polkit Agent: " + problem)
         return
     }
-    index = 0
+    var kept Option<own sinty.Export> = .Some($held)
+    agent.Edit(fn(&state agentState) void capture(&kept) { state.exported = replace kept with .None })
+    offerTo(system, sessions)
+    const watched = system.Share()
+    discard system.WatchName(authorityName(), fn(present bool) void capture($watched) { daemonMoved(watched, present) })
+}
+
+/// Tells the daemon that this agent answers for the sessions, and keeps the ones it took.
+fn offerTo(bus sinty.Bus, sessions texts.List) void {
+    var taken = texts.NewList()
+    var index = 0
     while index < sessions.Len() {
         const session = sessions.At(index)
         index += 1
-        match registerFor(system, sessionSubject(session)) {
-            Ok: gio.Debug(logDomain(), "Polkit Agent: registered for session " + session)
+        const subject = if session == "" { processSubject() } else { sessionSubject(session) }
+        match tellDaemon(bus, subject) {
+            Ok: {
+                gio.Debug(logDomain(), "Polkit Agent: registered for " + if session == "" { "this process" } else { "session " + session })
+                taken.Append(text.Copy(session))
+            }
             Err(problem): gio.Warning(logDomain(), "Failed to register for session " + session + ": " + problem)
         }
     }
-}
-
-fn registerFor(bus sinty.Bus, subject sinty.Variant) Result<void, String> {
-    const exported = bus.Export(agentPath(), agentXml(), agentInterface(),
-        fn(call sinty.Invocation, parameters sinty.Variant) void { answerDaemon(call, parameters) }) else problem {
-        return .Err(problem)
-    }
-    const told = tellDaemon(bus, subject)
-    match told {
-        Ok: {}
-        Err(problem): { return .Err(problem) }
-    }
-    var held Option<own sinty.Export> = .Some($exported)
-    var kept Option<sinty.Variant> = .Some(subject.Copy())
-    agent.Edit(fn(&state agentState) void capture(&held, &kept) {
-        state.exported = replace held with .None
-        state.subject = replace kept with .None
+    if taken.Len() == 0 return
+    var kept Option<texts.List> = .Some($taken)
+    agent.Edit(fn(&state agentState) void capture(&kept) {
+        const sessions = replace kept with .None else { return }
+        state.sessions = $sessions
         state.registered = true
     })
-    const watched = bus.Share()
-    discard bus.WatchName(authorityName(), fn(present bool) void capture($watched) { daemonMoved(watched, present) })
-    .Ok
 }
 
 fn tellDaemon(bus sinty.Bus, subject sinty.Variant) Result<void, String> {
@@ -190,24 +189,21 @@ fn tellDaemon(bus sinty.Bus, subject sinty.Variant) Result<void, String> {
 
 /// Registers again when the daemon comes back after a restart.
 fn daemonMoved(bus sinty.Bus, present bool) void {
-    var subject Option<sinty.Variant> = .None
-    if !present { agent.Edit(fn(&state agentState) void { state.registered = false }) }
-    agent.With(fn(state agentState) void capture(present, &subject) {
-        if !present || state.registered return
-        subject = sinty.CloneOption<sinty.Variant>(state.subject, fn(kept sinty.Variant) sinty.Variant { kept.Copy() })
-    })
     if !present {
+        agent.Edit(fn(&state agentState) void { state.registered = false })
         gio.Debug(logDomain(), "PolicyKit daemon disconnected from the bus")
         return
     }
-    const wanted = subject else { return }
-    match tellDaemon(bus, wanted) {
-        Ok: {
-            gio.Debug(logDomain(), "We are now a registered authentication agent")
-            agent.Edit(fn(&state agentState) void { state.registered = true })
+    var waiting = texts.NewList()
+    agent.With(fn(state agentState) void capture(&waiting) {
+        if state.registered return
+        var index = 0
+        while index < state.sessions.Len() {
+            waiting.Append(state.sessions.At(index))
+            index += 1
         }
-        Err(problem): gio.Debug(logDomain(), "Failed to register as an authentication agent: " + problem)
-    }
+    })
+    offerTo(bus, waiting)
 }
 
 fn processSession(system sinty.Bus) String {
