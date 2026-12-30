@@ -2,5 +2,7 @@ option('foundation_agent', type: 'string', value: '',
   description: 'Install this Foundation build of the agent')
 option('foundation_helper', type: 'string', value: '',
   description: 'Install this Foundation build of the authentication dialog')
+option('foundation_cpak_ui', type: 'string', value: '',
+  description: 'Install this Foundation build of the dialogs of cpak')
 option('legacy_vala', type: 'boolean', value: false,
   description: 'Build the legacy Vala implementation for comparison')

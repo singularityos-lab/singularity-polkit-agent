@@ -1,0 +1,47 @@
+package main
+
+import std.text
+import texts
+
+fn requested(values [String]) Options {
+    var list = texts.NewList()
+    for value in values { list.Append(text.Copy(value)) }
+    Options { values = list }
+}
+
+test "options are read by name after the command" {
+    const options = requested(["prompt", "--protocol", "1", "--heading", "Allow access?", "--offer-parent", "true"])
+    expect(options.Command() == "prompt")
+    expect(options.Understood())
+    expect(options.Value("--heading", "") == "Allow access?")
+    expect(options.Flag("--offer-parent"))
+    expect(!options.Flag("--offer-persistent"))
+    expect(options.Value("--body", "none") == "none")
+}
+
+test "a value is never taken for a name" {
+    const options = requested(["prompt", "--protocol", "1", "--body", "--offer-parent", "--heading", "true"])
+    expect(!options.Flag("--offer-parent"))
+    expect(options.Value("--heading", "") == "true")
+}
+
+test "another protocol is refused" {
+    expect(!requested(["prompt", "--protocol", "2"]).Understood())
+    expect(!requested(["prompt"]).Understood())
+}
+
+test "the answer follows the protocol" {
+    expect(replyLine(true, false, true) == "allow false true")
+    expect(replyLine(false, false, false) == "deny false false")
+}
+
+test "a step of progress has a share only when the total is known" {
+    const half = progressStep("50\t100\tDownloading")
+    expect(half.message == "Downloading")
+    const share = half.Fraction() else { -1.0 }
+    expect(share == 0.5)
+    expect(progressStep("3\t0\tUnpacking").Fraction().IsNone())
+    const over = progressStep("120\t100\t").Fraction() else { -1.0 }
+    expect(over == 1.0)
+    expect(progressStep("nonsense").message == "")
+}

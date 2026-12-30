@@ -1,3 +1,4 @@
 format foundation.workspace/v1
+member cpak-ui-sinty cpak-ui-sinty
 member singularity-polkit-agent singularity-polkit-agent
 member singularity-polkit-auth-helper singularity-polkit-auth-helper

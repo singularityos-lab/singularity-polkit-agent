@@ -71,8 +71,10 @@ else
   programs = {
     'singularity-polkit-agent': get_option('foundation_agent'),
     'singularity-polkit-auth-helper': get_option('foundation_helper'),
+    'cpak-ui-sinty': get_option('foundation_cpak_ui'),
   }
   foreach name, binary : programs
+    directory = name == 'cpak-ui-sinty' ? get_option('prefix') / 'libexec' / 'cpak' / 'ui' : get_option('libexecdir')
     if binary == ''
       foundationc = find_program('foundationc')
       headers = run_command('pkg-config', '--cflags-only-I', 'gobject-2.0',
@@ -88,13 +90,13 @@ else
         build_always_stale: true,
         build_by_default: true,
         install: true,
-        install_dir: get_option('libexecdir')
+        install_dir: directory
       )
     else
       install_data(binary,
         rename: name,
         install_mode: 'rwxr-xr-x',
-        install_dir: get_option('libexecdir')
+        install_dir: directory
       )
     endif
   endforeach

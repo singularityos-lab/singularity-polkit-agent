@@ -11,7 +11,7 @@ A lightweight Polkit authentication agent for the [Sinty Desktop Environment](ht
 - [Meson](https://mesonbuild.com/) ≥ 1.0
 - [Foundation](https://github.com/foundation-lang) SDK
 - polkit, for the daemon and its `polkit-agent-helper-1`
-- [libsingularity](https://github.com/singularityos-lab/libsingularity)
+- [sit and libsinty](https://github.com/singularityos-lab/libsinty), which `foundation package resolve` fetches
 
 ## Build & Install
 
@@ -93,3 +93,14 @@ Single-line completions, renames, and formatting changes do not need trailers.
 
 Coding agents must also follow [AGENTS.md](AGENTS.md) before changing files,
 creating commits, or opening pull requests.
+
+## Dialogs of cpak
+
+`cpak-ui-sinty` draws the questions and the progress windows of
+[cpak](https://github.com/Containerpak/cpak) with the look of the desktop. It is
+installed in `/usr/libexec/cpak/ui`, where cpak looks for it when
+`XDG_CURRENT_DESKTOP` names this desktop. Without it cpak uses its own windows.
+
+It takes one command: `probe` prints its name and protocol, `prompt` prints
+`allow` or `deny` followed by the two choices of the user, `progress` reads one
+`current<TAB>total<TAB>message` line per step until its input closes.

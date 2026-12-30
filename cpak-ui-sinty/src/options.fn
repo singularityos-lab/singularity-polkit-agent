@@ -1,0 +1,68 @@
+package main
+
+import reals
+import std.text
+import texts
+
+/// The options of a request, as pairs of a name and a value after the name of the command.
+struct Options {
+    values texts.List
+
+    /// Reads an option, or gives the fallback when it is missing.
+    fn Value(self, name String, fallback String) String {
+        var index = 1
+        while index + 1 < self.values.Len() {
+            if self.values.At(index) == name return self.values.At(index + 1)
+            index += 2
+        }
+        text.Copy(fallback)
+    }
+
+    fn Flag(self, name String) bool { self.Value(name, "false") == "true" }
+
+    fn Command(self) String {
+        if self.values.Len() == 0 return ""
+        self.values.At(0)
+    }
+
+    /// Tells whether cpak speaks the version of the protocol that this program knows.
+    fn Understood(self) bool { self.Value("--protocol", "") == "1" }
+}
+
+/// The line that tells cpak what the user chose.
+fn replyLine(accepted bool, parent bool, persistent bool) String {
+    (if accepted { "allow " } else { "deny " }) + flagText(parent) + " " + flagText(persistent)
+}
+
+fn flagText(value bool) String { if value { "true" } else { "false" } }
+
+/// How far a job is; total is zero when cpak does not know it.
+struct ProgressStep {
+    current i64
+    total i64
+    message String
+
+    /// The share done, or none when the total is not known.
+    fn Fraction(self) Option<f64> {
+        if self.total <= 0 return .None
+        if self.current >= self.total return .Some(1.0)
+        if self.current <= 0 return .Some(0.0)
+        .Some(reals.Of(self.current) / reals.Of(self.total))
+    }
+}
+
+fn progressStep(line String) ProgressStep {
+    const parts = texts.Split(line, 9)
+    ProgressStep {
+        current = countOf(parts, 0)
+        total = countOf(parts, 1)
+        message = if parts.Len() > 2 { parts.At(2) } else { "" }
+    }
+}
+
+fn countOf(parts texts.List, index i32) i64 {
+    if index >= parts.Len() return 0
+    const value = texts.ParseUnsigned(parts.At(index), 10, 63) else { return 0 }
+    const count = i64.From(value) else { return 0 }
+    count
+}

@@ -1,0 +1,42 @@
+package main
+
+import linux
+import sinty
+import sinty.i18n
+import sit
+import std.text
+import texts
+
+fn activateCode() u64 { 1 }
+
+/// The dialogs of cpak: "probe" names the program, "prompt" asks a question and "progress" follows a job.
+fn main(args [String]) i32 {
+    discard linux.IgnoreBrokenPipes()
+    var values = texts.NewList()
+    for argument in args { values.Append(text.Copy(argument)) }
+    const options = Options { values = values }
+    const command = options.Command()
+    if command == "probe" {
+        print("cpak-ui 1 sinty")
+        return 0
+    }
+    if !options.Understood() || (command != "prompt" && command != "progress") return 2
+    i18n.SetLocale(TextDomain(), i18n.ProgramLocaleDirectory())
+    const identifier = "it.cpak.Dialog"
+    const runtime = sinty.Start(identifier, "")
+    if sit.DisplayGetDefault().IsNone() return 2
+    const application = sinty.NewApplication(identifier, runtime.Emitter(), false, activateCode(), activateCode() + 1)
+    var program = texts.NewList()
+    program.Append("cpak-ui-sinty")
+    sinty.RunApplication($application, program, fn(application sinty.Application) i32 capture($runtime, $options, $command) {
+        application.Native.Hold()
+        var opened = false
+        while true {
+            const event = runtime.Next() else { break }
+            if opened || (event.Code != activateCode() && event.Code != activateCode() + 1) { continue }
+            opened = true
+            if command == "prompt" { openPrompt(application, options) } else { openProgress(application, options) }
+        }
+        0
+    })
+}

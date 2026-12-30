@@ -1,0 +1,156 @@
+package main
+
+import linux
+import sinty
+import sinty.i18n
+import sit
+import std.text
+import texts
+
+fn cardWidth() i32 { 460 }
+
+fn cardContent(dialog sinty.AppDialog) sit.Box {
+    const box = sit.NewBox(.Vertical, 16)
+    box.SetMarginTop(16)
+    box.SetMarginBottom(20)
+    box.SetMarginStart(24)
+    box.SetMarginEnd(24)
+    dialog.Content.Append(box)
+    box
+}
+
+fn paragraph(value String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetWrap(true)
+    label.SetXalign(0.0)
+    label.SetHalign(.Fill)
+    label.SetMaxWidthChars(52)
+    label
+}
+
+/// Shows a long text, such as the list of permissions of an application, without growing past the screen.
+fn scrolledParagraph(value String) sit.ScrolledWindow {
+    const scrolled = sit.NewScrolledWindow()
+    scrolled.SetPolicy(.Never, .Automatic)
+    scrolled.SetPropagateNaturalHeight(true)
+    scrolled.SetMaxContentHeight(280)
+    scrolled.SetChild(paragraph(value))
+    scrolled
+}
+
+fn answerButton(label String) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("pill")
+    button.SetSizeRequest(120, -1)
+    button
+}
+
+fn offeredRow(group sinty.PreferencesGroup, offered bool, title String, subtitle String, active bool) sinty.SwitchRow {
+    const row = sinty.NewSwitchRow(title, subtitle, active)
+    if offered { group.AddRow(row.Action.Row) }
+    row
+}
+
+/// Asks the question of cpak and writes the answer on the standard output.
+fn openPrompt(application sinty.Application, options Options) void {
+    const dialog = sinty.NewApplicationDialog(.Some(application.Native), options.Value("--heading", Tr("Confirm action")), cardWidth(), false)
+    const box = cardContent(dialog)
+    const wanted = options.Value("--application", "")
+    if wanted != "" {
+        box.Append(paragraph(i18n.Fill1(Tr("%s wants access to:"), wanted)))
+    }
+    const resource = options.Value("--resource", "")
+    if resource != "" {
+        const label = paragraph(resource)
+        label.AddCssClass("title-4")
+        box.Append(label)
+    }
+    const body = options.Value("--body", "")
+    if body != "" { box.Append(scrolledParagraph(body)) }
+
+    const group = sinty.NewPreferencesGroup("")
+    const offersParent = options.Flag("--offer-parent")
+    const offersPersistent = options.Flag("--offer-persistent")
+    const parent = offeredRow(group, offersParent, Tr("Whole Folder"),
+        Tr("Also give access to the folder that contains it"), options.Flag("--parent-selected"))
+    const persistent = offeredRow(group, offersPersistent, Tr("Remember This Choice"),
+        Tr("Do not ask again for this resource"), options.Flag("--persistent-selected"))
+    if offersParent || offersPersistent { box.Append(group.Root) }
+
+    const buttons = sit.NewBox(.Horizontal, 12)
+    buttons.SetHalign(.End)
+    const refusal = options.Value("--cancel-label", Tr("Cancel"))
+    const accept = answerButton(options.Value("--accept-label", Tr("Continue")))
+    if options.Flag("--recommended") { accept.AddCssClass("suggested-action") }
+    if refusal != "" {
+        const cancel = answerButton(refusal)
+        buttons.Append(cancel)
+        dialog.SetCancelButton(cancel)
+        discard cancel.OnClicked(fn() void capture(application) { answer(application, false, false, false) })
+    }
+    buttons.Append(accept)
+    box.Append(buttons)
+
+    discard accept.OnClicked(fn() void capture(application, parent, persistent, offersParent, offersPersistent) {
+        answer(application, true, offersParent && parent.Active(), offersPersistent && persistent.Active())
+    })
+    dialog.OverrideCloseDialog(fn() void capture(application) { answer(application, false, false, false) })
+    discard dialog.Window.OnCloseRequest(fn() bool capture(application) {
+        answer(application, false, false, false)
+        true
+    })
+    dialog.OpenDialog()
+}
+
+@threadlocal
+var answered bool = false
+
+/// Writes one answer only, whatever closes the window.
+fn answer(application sinty.Application, accepted bool, parent bool, persistent bool) void {
+    const first = answered.Edit(fn(&done bool) bool {
+        const fresh = !done
+        done = true
+        fresh
+    })
+    if !first return
+    print(replyLine(accepted, parent, persistent))
+    application.Native.Quit()
+}
+
+/// Shows how a job of cpak goes, from the lines on the standard input, until cpak closes them.
+fn openProgress(application sinty.Application, options Options) void {
+    const dialog = sinty.NewApplicationDialog(.Some(application.Native), options.Value("--heading", Tr("Working")), cardWidth(), false)
+    const box = cardContent(dialog)
+    const body = options.Value("--body", "")
+    if body != "" { box.Append(paragraph(body)) }
+    const bar = sit.NewProgressBar()
+    bar.SetPulseStep(0.08)
+    box.Append(bar)
+    const status = paragraph("")
+    status.AddCssClass("dim-label")
+    box.Append(status)
+    const window = dialog.Window
+    dialog.OverrideCloseDialog(fn() void capture(window) { window.SetVisible(false) })
+    window.SetHideOnClose(true)
+    dialog.OpenDialog()
+    const lines = linux.Duplicate(0) else { -1 }
+    readSteps(application, sinty.AdoptCommandStreams(lines, -1), bar, status)
+}
+
+fn readSteps(application sinty.Application, source sinty.CommandProcess, bar sit.ProgressBar, status sit.Label) void {
+    const kept = source.Clone()
+    source.ReadLine(fn(line Option<String>) void capture(application, $kept, bar, status) {
+        match line {
+            Some(content): {
+                const step = progressStep(content)
+                if step.message != "" { status.SetLabel(step.message) }
+                match step.Fraction() {
+                    Some(share): bar.SetFraction(share)
+                    None: bar.Pulse()
+                }
+                readSteps(application, kept, bar, status)
+            }
+            None: application.Native.Quit()
+        }
+    })
+}
