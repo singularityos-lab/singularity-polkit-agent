@@ -1,5 +1,2 @@
-# List of source files containing translatable strings.
-legacy/src/agent.vala
-legacy/src/auth_dialog.vala
-legacy/src/helper_main.vala
-legacy/src/main.vala
+cpak-ui-sinty/src/windows.fn
+singularity-polkit-auth-helper/src/auth_dialog.fn

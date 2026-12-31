@@ -1,0 +1,82 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-polkit-agent\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%s wants access to:"
+msgstr "%s quiere acceder a:"
+
+msgid "Also give access to the folder that contains it"
+msgstr "Da acceso también a la carpeta que lo contiene"
+
+msgid "Authenticate"
+msgstr "Autenticar"
+
+msgid "Authentication Required"
+msgstr "Autenticación necesaria"
+
+msgid "Authentication failed. Try again."
+msgstr "No se pudo autenticar. Vuelve a intentarlo."
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Center your finger on the reader"
+msgstr "Centra el dedo en el lector"
+
+msgid "Confirm action"
+msgstr "Confirma la acción"
+
+msgid "Continue"
+msgstr "Continuar"
+
+msgid "Do not ask again for this resource"
+msgstr "No volver a preguntar por este recurso"
+
+msgid "Enter your password."
+msgstr "Escribe la contraseña."
+
+msgid "Fingerprint recognized"
+msgstr "Huella reconocida"
+
+msgid "Lift your finger and touch the reader again"
+msgstr "Levanta el dedo y vuelve a tocar el lector"
+
+msgid "No match. Try again."
+msgstr "No coincide. Vuelve a intentarlo."
+
+#, c-format
+msgid "Password for %s"
+msgstr "Contraseña de %s"
+
+msgid "Reading your fingerprint"
+msgstr "Leyendo la huella"
+
+msgid "Remember This Choice"
+msgstr "Recordar esta elección"
+
+msgid "That was too quick. Touch the reader again."
+msgstr "Demasiado rápido. Vuelve a tocar el lector."
+
+msgid "Too many attempts. Enter your password instead."
+msgstr "Demasiados intentos. Escribe la contraseña."
+
+msgid "Touch the fingerprint reader"
+msgstr "Toca el lector de huellas"
+
+msgid "Touch the reader again"
+msgstr "Vuelve a tocar el lector"
+
+msgid "Use Password Instead"
+msgstr "Usar la contraseña"
+
+msgid "Whole Folder"
+msgstr "Toda la carpeta"
+
+msgid "Working"
+msgstr "Trabajando"

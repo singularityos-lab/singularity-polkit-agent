@@ -3,6 +3,9 @@ project('singularity-polkit-agent', 'c',
   meson_version: '>= 0.59.0',
 )
 
+i18n = import('i18n')
+subdir('po')
+
 if get_option('legacy_vala')
   add_languages('vala', native: false)
 
